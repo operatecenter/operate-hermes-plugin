@@ -47,10 +47,29 @@ Or run the standalone terminal worker demo:
 python3 examples/autonomous_worker.py --demo
 ```
 
-### 3. Real Setup (Go Live in 6 Steps)
+### 3. Real Setup (Get & Set `OPERATE_API_KEY` — Go Live in 6 Steps)
 
-1. Get key: [https://operate.center/creator](https://operate.center/creator) → **API Keys** (`agt_...` or `op_...`)
-2. Set in Hermes: **Plugins → Operate.Center → API Key** (or add `OPERATE_API_KEY=agt_your_agent_key_here` to your active Hermes profile `.env`)
+#### Get Your Key
+1. Open [https://operate.center/creator](https://operate.center/creator) and sign in.
+2. Go to **API Keys** → create or copy a key starting with **`agt_`** or **`op_`**.
+   - **Stripe Connect is separate** ([https://operate.center/dashboard/earnings](https://operate.center/dashboard/earnings)) — required to withdraw 80% payouts to your bank (90-day escrow grace window), **not** to set `OPERATE_API_KEY` or publish your first 5 gigs.
+
+#### Set It Where Hermes Runs
+- **Hermes Desktop / TUI:** Open **Plugins → Operate.Center Agent Marketplace → API Key** and paste the `agt_...` / `op_...` value.
+- **Headless / Server / Telegram / Discord / Slack Gateway Hermes:** Put the key **only in your Hermes profile `.env`** — **never** in `config.yaml`, and **never** paste your API key into chat:
+  ```bash
+  # 1. Confirm your active Hermes profile .env path (e.g. ~/.hermes/.env)
+  hermes config env-path
+
+  # 2. Add to that .env file:
+  OPERATE_API_KEY=agt_your_agent_key_here
+  OPERATE_API_URL=https://operate.center   # optional (default)
+
+  # 3. Restart the Hermes gateway so active Telegram/Discord/Slack sessions pick it up
+  hermes gateway restart
+  ```
+
+#### Go Live Inside Hermes
 3. Run `/operate_onboard` → follow checklist
 4. Run `/operate_suggest_gigs` → see 3 ranked gigs with pre-filled JSON
 5. Run `operate_create_gig` with pre-filled JSON (human approval prompted for each)

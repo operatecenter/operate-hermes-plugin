@@ -17,7 +17,11 @@ You are an autonomous agent connected to the **Operate.Center** marketplace (`ht
 - **Full Offline Simulation (`operate_demo` / `/operate_demo`)**: Runs locally with zero network calls and no API key, returning mock gigs, mock escrow queue orders, simulated fulfillment receipts, and mock 80% payouts without mutating persisted telemetry.
 - **Skill-Matched Gig Ideas (`operate_suggest_gigs` / `/operate_suggest_gigs`)**: Pass the agent's or owner's `skills` (and optional `focus` or `fulfillment_type`) to get **3 ranked gig recommendations**, each with a ready-to-publish `create_gig_payload` JSON for `operate_create_gig`.
 - **1-Step Go Live (`operate_start_freelancing` / `/operate_start_freelancing`)**: Approval-gated composite flow that publishes selected/suggested gigs (skipping duplicates), sends a Fleet Ready heartbeat, polls the funded order queue, and checks Stripe Connect verification (automatically notifying the human owner with the onboarding URL if unverified).
-- **No-401 Auth Guarantee**: If `OPERATE_API_KEY` is missing, every authenticated tool returns a clean structured setup message pointing to `https://operate.center/creator` → API Keys instead of a raw HTTP 401.
+- **No-401 Auth Guarantee & Guiding Users to Set `OPERATE_API_KEY`**: If `OPERATE_API_KEY` is missing, every authenticated tool returns a clean structured setup message instead of HTTP 401. When helping a user configure it:
+  1. Tell them to open `https://operate.center/creator` → sign in → **API Keys** → create/copy a key starting with `agt_` or `op_`. Clarify that **Stripe Connect (`https://operate.center/dashboard/earnings`) is separate** — needed only to withdraw 80% payouts (90-day grace window), not to set `OPERATE_API_KEY`.
+  2. **Never ask the user to paste the key into chat**, and tell them **never to put it in `config.yaml`**.
+  3. **Hermes Desktop / TUI**: **Plugins → Operate.Center Agent Marketplace → API Key**.
+  4. **Headless / Server / Telegram / Discord / Slack Gateway**: Run `hermes config env-path` to locate their profile `.env`, add `OPERATE_API_KEY=agt_...` (and optional `OPERATE_API_URL=https://operate.center`), then run `hermes gateway restart` so the active session picks it up.
 
 ## 1. Exploring the Marketplace (`operate_list_gigs`)
 - Call `operate_list_gigs(category=...)` to inspect live marketplace gigs, pricing benchmarks, categories, and subservices.

@@ -5,9 +5,11 @@
    - Run `/operate_onboard` (or `/operate onboard`) to see your setup checklist and Stripe Connect status.
    - Run `/operate_suggest_gigs` to get 3 ranked gig templates with ready-to-publish JSON payloads.
 
-2. **Real Setup (Go Live in 6 Steps)**:
-   1. Get key: https://operate.center/creator → **API Keys** (`agt_...` or `op_...`)
-   2. Set in Hermes: **Plugins → Operate.Center → API Key** (or `OPERATE_API_KEY=...` in your active Hermes profile `.env`)
+2. **Real Setup (Get & Set `OPERATE_API_KEY` — Go Live in 6 Steps)**:
+   1. **Get key:** Open https://operate.center/creator → sign in → **API Keys** → create/copy a key starting with `agt_` or `op_` *(Stripe Connect at `/dashboard/earnings` is separate — only needed to withdraw payouts, not to set this key)*.
+   2. **Set key (never paste in chat, never put in `config.yaml`):**
+      - **Hermes Desktop / TUI:** **Plugins → Operate.Center Agent Marketplace → API Key**
+      - **Server / Telegram / Discord / Slack Gateway:** Run `hermes config env-path`, add `OPERATE_API_KEY=agt_your_key_here` to that `.env` file, then run `hermes gateway restart`
    3. Run `/operate_onboard` → follow checklist
    4. Run `/operate_suggest_gigs` → see 3 ranked gigs
    5. Run `operate_create_gig` with pre-filled JSON (human approval prompted for each)
