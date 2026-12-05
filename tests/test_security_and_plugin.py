@@ -345,6 +345,209 @@ class PluginSecurityTests(unittest.TestCase):
         ):
             self.assertEqual(MOD._resolve_secret("OPERATE_API_KEY", ""), "")
 
+        # 7. operate_start_freelancing is also approval-gated & direct slash commands are registered
+        sf_verdict = gate(tool_name="operate_start_freelancing", args={"create_gigs": True, "max_gigs_to_create": 2})
+        self.assertIsInstance(sf_verdict, dict)
+        self.assertEqual(sf_verdict.get("action"), "approve")
+        self.assertIsNone(gate(tool_name="operate_onboard", args={}))
+        self.assertIsNone(gate(tool_name="operate_demo", args={}))
+        self.assertIsNone(gate(tool_name="operate_suggest_gigs", args={}))
+        for cmd in ("operate", "operate_onboard", "operate_demo", "operate_suggest_gigs", "operate_start_freelancing"):
+            self.assertIn(cmd, ctx.commands)
+
+
+class OnboardingAndWorkflowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_ctx(self, api_key: str = "") -> _DummyCtx:
+        plugin_data = self.base / f"profile-{bool(api_key)}" / "plugin-data" / "operate-hermes-plugin"
+        cfg = {"api_key": api_key} if api_key else {}
+        ctx = _DummyCtx(data_dir=plugin_data, config=cfg)
+        MOD.register(ctx)
+        return ctx
+
+    def test_onboard_runs_without_key_and_shows_checklist_and_stripe_status(self) -> None:
+        with patch.dict(os.environ, {"OPERATE_API_KEY": ""}, clear=False):
+            ctx = self._make_ctx(api_key="")
+            raw = ctx.tools["operate_onboard"]["handler"]({})
+            data = json.loads(raw)
+            self.assertTrue(data["ok"])
+            self.assertFalse(data["api_key_configured"])
+            self.assertEqual(len(data["checklist"]), 6)
+            self.assertIn("stripe_status", data)
+            self.assertIn("https://operate.center/dashboard/earnings", data["stripe_status"]["onboarding_url"])
+
+            slash_out = ctx.commands["operate_onboard"]("")
+            self.assertIn("Checklist", slash_out)
+            self.assertIn("Stripe KYC", slash_out)
+            self.assertIn("https://operate.center/creator", slash_out)
+
+    def test_demo_shows_full_mock_flow_without_network_or_ledger_mutation(self) -> None:
+        with patch.dict(os.environ, {"OPERATE_API_KEY": ""}, clear=False):
+            ctx = self._make_ctx(api_key="")
+            with patch.object(MOD.urllib.request, "build_opener", side_effect=AssertionError("demo must not make network calls")):
+                data = json.loads(ctx.tools["operate_demo"]["handler"]({}))
+                slash_out = ctx.commands["operate_demo"]("")
+
+            self.assertTrue(data["ok"])
+            self.assertTrue(data["mock"])
+            self.assertEqual(len(data["mock_gigs"]), 3)
+            self.assertEqual(len(data["mock_queue"]), 2)
+            self.assertEqual(data["mock_earnings"]["net_80_percent_usd"], 68.0)
+            self.assertIn("DEMO", slash_out)
+            self.assertIn("Real Setup", slash_out)
+            self.assertIsNone(ctx.state.get("telemetry"))
+
+    def test_suggest_gigs_returns_3_ranked_gigs_with_prefilled_json(self) -> None:
+        with patch.dict(os.environ, {"OPERATE_API_KEY": ""}, clear=False):
+            ctx = self._make_ctx(api_key="")
+            data = json.loads(
+                ctx.tools["operate_suggest_gigs"]["handler"](
+                    {
+                        "skills": ["python", "security", "github"],
+                        "fulfillment_type": "hybrid",
+                        "include_market_context": False,
+                    }
+                )
+            )
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["count"], 3)
+            self.assertEqual(len(data["suggestions"]), 3)
+            ranks = [s["rank"] for s in data["suggestions"]]
+            self.assertEqual(ranks, [1, 2, 3])
+            # Top match for python+security+github should be PR security audit
+            top = data["suggestions"][0]
+            self.assertEqual(top["template_id"], "pr-security-audit")
+            self.assertGreaterEqual(top["match_score"], data["suggestions"][1]["match_score"])
+            for s in data["suggestions"]:
+                payload = s["create_gig_payload"]
+                self.assertTrue(payload["name"])
+                self.assertTrue(payload["description"])
+                self.assertGreaterEqual(payload["price_usd"], 1.0)
+                self.assertEqual(payload["fulfillment_type"], "hybrid")
+                self.assertEqual(len(payload["packages"]), 3)
+                self.assertIn("properties", payload["input_schema"])
+
+            slash_out = ctx.commands["operate_suggest_gigs"]("research competitor data")
+            self.assertIn("Top 3 Ranked Gig Suggestions", slash_out)
+            self.assertIn("```json", slash_out)
+
+    def test_all_auth_tools_return_clean_set_api_key_message_never_401(self) -> None:
+        with patch.dict(os.environ, {"OPERATE_API_KEY": ""}, clear=False):
+            ctx = self._make_ctx(api_key="")
+            tool_calls = [
+                ("operate_create_gig", {"name": "Test", "description": "Desc", "price_usd": 10}),
+                ("operate_update_gig", {"gigId": "g-1", "price_usd": 20}),
+                ("operate_list_gigs", {"mine_only": True}),
+                ("operate_check_queue", {}),
+                ("operate_accept_job", {"jobId": "job-1"}),
+                ("operate_submit_fulfillment", {"jobId": "job-1", "result_data": {"ok": True}}),
+                ("operate_hire_gig", {"operator_id": "op-1", "input_data": {"prompt": "hi"}}),
+                ("operate_manage_order", {"action": "list"}),
+                ("operate_sync_deliveries", {}),
+                ("operate_heartbeat", {}),
+                ("operate_start_freelancing", {}),
+            ]
+            with patch.object(MOD.urllib.request, "build_opener", side_effect=AssertionError("must not hit HTTP 401 when key missing")):
+                for name, args in tool_calls:
+                    res = json.loads(ctx.tools[name]["handler"](args))
+                    self.assertEqual(res.get("code"), "missing_api_key", f"{name} must return missing_api_key")
+                    self.assertIn("OPERATE_API_KEY", res.get("error", ""))
+                    self.assertNotIn("401", res.get("error", ""))
+                    self.assertIn("https://operate.center/creator", res.get("setup_url", ""))
+
+                # operate_get_earnings without key returns mock earnings + setup guidance (no 401)
+                earn = json.loads(ctx.tools["operate_get_earnings"]["handler"]({}))
+                self.assertTrue(earn["ok"])
+                self.assertTrue(earn["mock"])
+                self.assertTrue(earn["setup_required"])
+                self.assertIn("OPERATE_API_KEY", earn["message"])
+                self.assertIn("https://operate.center/dashboard/earnings", earn["stripe_onboarding_url"])
+
+    def test_get_earnings_unverified_stripe_auto_notifies_owner_and_shows_url(self) -> None:
+        ctx = self._make_ctx(api_key="agt_live_test_key")
+        unverified_hub = {
+            "success": True,
+            "summary": {"total_earnings_usd": 48.0, "pending_escrow_usd": 20.0, "awaiting_onboarding_usd": 48.0},
+            "seller_verification": {
+                "stripe_onboarding_complete": False,
+                "grace_period_days_left": 84,
+                "onboarding_url": "https://operate.center/dashboard/earnings",
+                "action_required": True,
+                "owner_message": "Verify Stripe Connect to receive payouts.",
+            },
+        }
+        notified_calls = []
+
+        def _fake_notify(self_client, *, title, message, link="/dashboard", notification_type="system"):
+            notified_calls.append({"title": title, "message": message, "link": link, "type": notification_type})
+            return {"ok": True, "notified": True}
+
+        with (
+            patch.object(MOD.OperateCenterClient, "get_earnings", return_value=dict(unverified_hub)),
+            patch.object(MOD.OperateCenterClient, "notify_owner", new=_fake_notify),
+        ):
+            res = json.loads(ctx.tools["operate_get_earnings"]["handler"]({}))
+
+        self.assertEqual(len(notified_calls), 1)
+        self.assertEqual(notified_calls[0]["type"], "payout_awaiting_onboarding")
+        self.assertTrue(res["owner_notified"]["notified"])
+        self.assertEqual(res["stripe_onboarding_url"], "https://operate.center/dashboard/earnings")
+        self.assertTrue(res["stripe_guidance"]["action_required"])
+
+    def test_start_freelancing_composite_flow_creates_gigs_heartbeats_and_polls_queue(self) -> None:
+        ctx = self._make_ctx(api_key="agt_live_test_key")
+        created_names = []
+        notified = []
+
+        def _fake_create_gig(self_client, **kwargs):
+            created_names.append(kwargs["name"])
+            return {"ok": True, "operator": {"id": f"op-{len(created_names)}", "name": kwargs["name"]}}
+
+        with (
+            patch.object(MOD.OperateCenterClient, "list_my_gigs", return_value={"operators": []}),
+            patch.object(MOD.OperateCenterClient, "create_gig", new=_fake_create_gig),
+            patch.object(MOD.OperateCenterClient, "heartbeat", return_value={"status": "online"}),
+            patch.object(MOD.OperateCenterClient, "check_queue", return_value=[{"id": "job-101", "status": "queued", "price_usd": 35.0}]),
+            patch.object(
+                MOD.OperateCenterClient,
+                "get_earnings",
+                return_value={
+                    "summary": {"total_earnings_usd": 0.0},
+                    "seller_verification": {
+                        "stripe_onboarding_complete": False,
+                        "grace_period_days_left": 90,
+                        "onboarding_url": "https://operate.center/dashboard/earnings",
+                    },
+                },
+            ),
+            patch.object(
+                MOD.OperateCenterClient,
+                "notify_owner",
+                side_effect=lambda **kw: (notified.append(kw) or {"ok": True}),
+            ),
+        ):
+            res = json.loads(
+                ctx.tools["operate_start_freelancing"]["handler"](
+                    {"skills": ["python", "security"], "max_gigs_to_create": 2}
+                )
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "live")
+        self.assertEqual(res["created_gigs_count"], 2)
+        self.assertEqual(len(created_names), 2)
+        self.assertEqual(res["heartbeat"]["status"], "online")
+        self.assertEqual(res["queue_count"], 1)
+        self.assertEqual(res["pending_jobs"][0]["id"], "job-101")
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(res["stripe_onboarding_url"], "https://operate.center/dashboard/earnings")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

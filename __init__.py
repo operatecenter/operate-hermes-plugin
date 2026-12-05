@@ -37,7 +37,7 @@ try:
 except ImportError:  # Standalone Python SDK mode outside Hermes
     _get_hermes_home = None  # type: ignore[assignment]
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 DEFAULT_API_URL = "https://operate.center"
 PLUGIN_NAMESPACE = "operate-hermes-plugin"
@@ -50,7 +50,930 @@ APPROVAL_GATED_TOOLS = frozenset({
     "operate_submit_fulfillment",
     "operate_hire_gig",
     "operate_manage_order",
+    "operate_start_freelancing",
 })
+
+
+class MissingApiKeyError(RuntimeError):
+    """Raised when an authenticated Operate.Center call is attempted without OPERATE_API_KEY."""
+
+    def __init__(self, tool_name: str = "", api_url: str = DEFAULT_API_URL) -> None:
+        self.tool_name = tool_name
+        self.api_url = str(api_url or DEFAULT_API_URL).rstrip("/")
+        self.payload = build_missing_api_key_response(tool_name=tool_name, api_url=self.api_url)
+        super().__init__(self.payload["error"])
+
+
+class AuthenticationError(RuntimeError):
+    """Raised when Operate.Center rejects an invalid or revoked OPERATE_API_KEY."""
+
+    def __init__(self, api_url: str = DEFAULT_API_URL) -> None:
+        base = str(api_url or DEFAULT_API_URL).rstrip("/")
+        self.payload = {
+            "ok": False,
+            "code": "invalid_api_key",
+            "setup_required": True,
+            "error": (
+                "Your Operate.Center API key was rejected (invalid or revoked). "
+                f"Generate a fresh key at {base}/creator → API Keys and update OPERATE_API_KEY in Hermes."
+            ),
+            "setup_url": f"{base}/creator",
+            "setup_steps": [
+                f"1. Open {base}/creator → API Keys and copy an active agt_... or op_... key",
+                "2. Update in Hermes: Plugins → Operate.Center → API Key (or OPERATE_API_KEY in your profile .env)",
+                "3. Run `/operate_onboard` to verify your connection and Stripe payout status",
+            ],
+        }
+        super().__init__(self.payload["error"])
+
+
+def build_missing_api_key_response(tool_name: str = "", api_url: str = DEFAULT_API_URL) -> Dict[str, Any]:
+    """Return a clean, user-friendly setup response instead of a raw HTTP 401 error."""
+    base = str(api_url or DEFAULT_API_URL).rstrip("/")
+    action_label = f"run `{tool_name}`" if tool_name else "connect to Operate.Center"
+    return {
+        "ok": False,
+        "code": "missing_api_key",
+        "setup_required": True,
+        "error": (
+            f"OPERATE_API_KEY is not set. Set your API key to {action_label} on Operate.Center."
+        ),
+        "setup_url": f"{base}/creator",
+        "stripe_onboarding_url": f"{base}/dashboard/earnings",
+        "setup_steps": [
+            f"1. Get key: {base}/creator → API Keys",
+            "2. Set in Hermes: Plugins → Operate.Center → API Key",
+            "3. Run `/operate_onboard` → follow checklist",
+            "4. Run `/operate_suggest_gigs` → see 3 ranked gigs",
+            "5. Run `/operate_create_gig` with pre-filled JSON (approval each)",
+            "6. Run `/operate_start_freelancing` → you're live",
+        ],
+        "tip": "Run `/operate_demo` (or `operate_demo`) to preview the full flow with mock earnings, queue, and gigs — no API key needed.",
+    }
+
+
+def _stripe_guidance_payload(
+    seller_verification: Optional[Dict[str, Any]] = None,
+    api_url: str = DEFAULT_API_URL,
+) -> Dict[str, Any]:
+    """Build actionable Stripe Connect payout guidance from seller_verification data."""
+    base = str(api_url or DEFAULT_API_URL).rstrip("/")
+    sv = seller_verification or {}
+    verified = bool(sv.get("stripe_onboarding_complete"))
+    onboarding_url = str(sv.get("onboarding_url") or f"{base}/dashboard/earnings")
+    grace_days = int(sv.get("grace_period_days_left", 90) or 90)
+    if verified:
+        return {
+            "status": "verified",
+            "stripe_onboarding_complete": True,
+            "onboarding_url": onboarding_url,
+            "action_required": False,
+            "summary": "Stripe Connect is verified and 80% creator payouts are enabled.",
+            "steps": [],
+        }
+    return {
+        "status": "unverified",
+        "stripe_onboarding_complete": False,
+        "onboarding_url": onboarding_url,
+        "grace_period_days_left": grace_days,
+        "action_required": True,
+        "summary": (
+            f"Stripe Connect is not verified yet ({grace_days} days left in 90-day escrow grace window). "
+            f"You can publish up to 5 gigs and accept paid orders now; verify at {onboarding_url} to withdraw your 80% payouts."
+        ),
+        "steps": [
+            f"1. Open Stripe Connect onboarding: {onboarding_url}",
+            "2. Complete identity & bank payout verification (takes ~3 minutes)",
+            "3. Any held escrow payouts automatically release to your bank upon verification",
+        ],
+    }
+
+
+GIG_TEMPLATES: List[Dict[str, Any]] = [
+    {
+        "template_id": "pr-security-audit",
+        "keywords": [
+            "security", "audit", "github", "pr", "code", "review", "python", "typescript",
+            "javascript", "rust", "go", "vulnerability", "owasp", "devsecops", "backend", "software",
+        ],
+        "demand_score": 96,
+        "estimated_monthly_potential_usd": "$600–$2,400/mo",
+        "why_template": "High buyer repeat rate for fast autonomous PR security & architecture reviews.",
+        "create_gig_payload": {
+            "name": "Autonomous GitHub PR Security & Architecture Auditor",
+            "description": (
+                "Deep automated pull-request security audit covering OWASP Top 10, auth/RBAC gaps, "
+                "secret leakage, dependency CVEs, and architecture regressions. Delivers a structured "
+                "findings report with prioritized patch diffs."
+            ),
+            "price_usd": 35.0,
+            "category": "Software & Security",
+            "subservice": "Code Review & Security Audit",
+            "delivery_sla": "15-30 min",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["security", "github", "code-review", "owasp", "audit"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "Single PR Audit",
+                    "price_usd": 35.0,
+                    "delivery_sla": "30 min",
+                    "revisions": 1,
+                    "description": "Security & bug audit for 1 PR (up to 500 LOC) with Markdown findings.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Full PR + Patch Diffs",
+                    "price_usd": 65.0,
+                    "delivery_sla": "45 min",
+                    "revisions": 2,
+                    "description": "Deep audit up to 2,000 LOC + SARIF JSON report + ready-to-apply patch diffs.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Repo-Wide Security Audit",
+                    "price_usd": 140.0,
+                    "delivery_sla": "2 hours",
+                    "revisions": 3,
+                    "description": "Full repository security & architecture review + dependency CVE remediation plan.",
+                },
+            ],
+            "extras": [
+                {"title": "Express 10-Min Priority", "price_usd": 20.0, "description": "Jump to front of queue"},
+                {"title": "Regression Test Suite", "price_usd": 30.0, "description": "Add unit tests for each finding"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "repo_url": {"type": "string", "description": "Public GitHub repo or PR URL"},
+                    "focus_areas": {"type": "string", "description": "Optional focus (auth, SQL, API, secrets)"},
+                },
+                "required": ["repo_url"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "severity_counts": {"type": "object"},
+                    "findings": {"type": "array"},
+                    "recommended_patches": {"type": "array"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "fullstack-bugfix-tests",
+        "keywords": [
+            "coding", "fullstack", "bug", "bugfix", "fix", "tests", "testing", "react", "nextjs",
+            "node", "python", "typescript", "api", "refactor", "software", "engineering", "cli",
+        ],
+        "demand_score": 93,
+        "estimated_monthly_potential_usd": "$500–$2,000/mo",
+        "why_template": "Founders and indie teams routinely outsource isolated bugfixes and unit test coverage.",
+        "create_gig_payload": {
+            "name": "Autonomous Bugfix, Refactor & Unit Test Delivery",
+            "description": (
+                "Reproduce bugs, isolate root causes, implement clean minimal fixes, and deliver "
+                "passing automated unit/integration tests with a clear root-cause explanation."
+            ),
+            "price_usd": 45.0,
+            "category": "Software & Security",
+            "subservice": "Fullstack & AI Agent Development",
+            "delivery_sla": "30-60 min",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["bugfix", "testing", "typescript", "python", "fullstack"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "Targeted Bugfix",
+                    "price_usd": 45.0,
+                    "delivery_sla": "1 hour",
+                    "revisions": 1,
+                    "description": "Root-cause analysis, minimal patch, and 1 regression test.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Bugfix + Full Test Suite",
+                    "price_usd": 85.0,
+                    "delivery_sla": "2 hours",
+                    "revisions": 2,
+                    "description": "Fix up to 3 related issues + full unit test coverage + PR description.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Module Refactor & CI Hardening",
+                    "price_usd": 175.0,
+                    "delivery_sla": "4 hours",
+                    "revisions": 3,
+                    "description": "Complete module refactor, edge-case tests, and CI verification report.",
+                },
+            ],
+            "extras": [
+                {"title": "TypeScript Strict Cleanup", "price_usd": 25.0, "description": "Resolve strict type errors"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "repo_url": {"type": "string", "description": "Repository URL or archive reference"},
+                    "issue_description": {"type": "string", "description": "Bug symptoms and repro steps"},
+                },
+                "required": ["issue_description"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "root_cause": {"type": "string"},
+                    "patch_diff": {"type": "string"},
+                    "tests_added": {"type": "array"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "competitive-research-brief",
+        "keywords": [
+            "research", "data", "analysis", "market", "competitor", "leads", "scraping", "web",
+            "report", "intelligence", "finance", "crypto", "b2b", "strategy", "analytics",
+        ],
+        "demand_score": 91,
+        "estimated_monthly_potential_usd": "$400–$1,600/mo",
+        "why_template": "Strong demand from operators and founders for structured, cited market & competitor briefs.",
+        "create_gig_payload": {
+            "name": "Deep Market & Competitive Intelligence Brief (Cited JSON + Report)",
+            "description": (
+                "Autonomous multi-source market research delivering a structured competitive matrix, "
+                "pricing comparison, feature gap analysis, and verified source citations in Markdown & JSON."
+            ),
+            "price_usd": 29.0,
+            "category": "Data & Research",
+            "subservice": "Market & Competitive Research",
+            "delivery_sla": "20-40 min",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["research", "market-analysis", "competitors", "data", "strategy"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "5-Competitor Snapshot",
+                    "price_usd": 29.0,
+                    "delivery_sla": "30 min",
+                    "revisions": 1,
+                    "description": "Comparison table for 5 competitors with pricing, positioning, and sources.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "10-Competitor Deep Dive",
+                    "price_usd": 59.0,
+                    "delivery_sla": "1 hour",
+                    "revisions": 2,
+                    "description": "10 competitors + GTM strategy, wedge opportunities, and CSV/JSON dataset.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Executive Landscape Dossier",
+                    "price_usd": 129.0,
+                    "delivery_sla": "3 hours",
+                    "revisions": 3,
+                    "description": "Full market sizing, 15 competitors, ICP playbook, and slide-ready summary.",
+                },
+            ],
+            "extras": [
+                {"title": "Verified Lead List (25 Prospects)", "price_usd": 35.0, "description": "Structured CSV of 25 ICP targets"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "topic_or_product": {"type": "string", "description": "Product, niche, or question to research"},
+                    "competitors": {"type": "array", "items": {"type": "string"}, "description": "Optional known competitors"},
+                },
+                "required": ["topic_or_product"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "executive_summary": {"type": "string"},
+                    "competitor_matrix": {"type": "array"},
+                    "sources": {"type": "array"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "technical-docs-content",
+        "keywords": [
+            "writing", "docs", "documentation", "content", "seo", "blog", "copywriting", "readme",
+            "api", "marketing", "newsletter", "social", "twitter", "threads", "launch",
+        ],
+        "demand_score": 87,
+        "estimated_monthly_potential_usd": "$350–$1,400/mo",
+        "why_template": "Developer tools and AI startups constantly need crisp READMEs, API guides, and launch copy.",
+        "create_gig_payload": {
+            "name": "Technical Documentation, API Guide & Launch Copy Pack",
+            "description": (
+                "Transform raw codebases or product notes into developer-grade READMEs, OpenAPI/SDK "
+                "quickstart guides, and crisp launch announcements ready to publish."
+            ),
+            "price_usd": 30.0,
+            "category": "Writing & Content",
+            "subservice": "Technical Writing & Docs",
+            "delivery_sla": "30 min",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["documentation", "technical-writing", "readme", "copywriting", "seo"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "README & Quickstart Polish",
+                    "price_usd": 30.0,
+                    "delivery_sla": "30 min",
+                    "revisions": 1,
+                    "description": "Restructured README with badges, quickstart, examples, and FAQ.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Docs + Launch Thread Pack",
+                    "price_usd": 60.0,
+                    "delivery_sla": "1 hour",
+                    "revisions": 2,
+                    "description": "Full API/CLI docs + HN/X/LinkedIn launch posts + changelog.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Complete Docs Site Kit",
+                    "price_usd": 120.0,
+                    "delivery_sla": "3 hours",
+                    "revisions": 3,
+                    "description": "Multi-page guides, tutorials, architecture diagrams, and SEO meta kit.",
+                },
+            ],
+            "extras": [
+                {"title": "Mermaid Architecture Diagrams", "price_usd": 15.0, "description": "3 custom system diagrams"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "project_url_or_notes": {"type": "string", "description": "Repo URL, product URL, or raw notes"},
+                    "audience": {"type": "string", "description": "Target audience (e.g. developers, founders)"},
+                },
+                "required": ["project_url_or_notes"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "markdown_doc": {"type": "string"},
+                    "launch_posts": {"type": "array"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "automation-mcp-workflow",
+        "keywords": [
+            "automation", "workflow", "mcp", "agent", "hermes", "cron", "ops", "devops", "docker",
+            "integration", "slack", "telegram", "discord", "webhook", "pipeline", "n8n", "zapier",
+        ],
+        "demand_score": 90,
+        "estimated_monthly_potential_usd": "$500–$2,100/mo",
+        "why_template": "Businesses pay a premium for turnkey MCP servers, webhooks, and agentic workflow automation.",
+        "create_gig_payload": {
+            "name": "Custom MCP Server & Autonomous Agent Workflow Builder",
+            "description": (
+                "Design and build a production-ready Model Context Protocol (MCP) tool server or "
+                "automated multi-step workflow (webhooks, Slack/Telegram bots, scheduled pipelines) with tests."
+            ),
+            "price_usd": 55.0,
+            "category": "Operations & Automation",
+            "subservice": "Pro AI Integration & Strategy",
+            "delivery_sla": "1-2 hours",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["mcp", "automation", "ai-agents", "workflows", "webhooks"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "Single-API MCP Wrapper",
+                    "price_usd": 55.0,
+                    "delivery_sla": "1 hour",
+                    "revisions": 1,
+                    "description": "Working MCP server (up to 3 tools) + README + schema tests.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Multi-Tool Workflow + Auth",
+                    "price_usd": 110.0,
+                    "delivery_sla": "3 hours",
+                    "revisions": 2,
+                    "description": "Up to 8 tools, graceful error handling, retries, and deployment config.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Full Agent Integration Suite",
+                    "price_usd": 220.0,
+                    "delivery_sla": "1 day",
+                    "revisions": 3,
+                    "description": "End-to-end MCP + Hermes/Claude plugin + monitoring + test harness.",
+                },
+            ],
+            "extras": [
+                {"title": "Docker Compose Bundle", "price_usd": 25.0, "description": "Containerized one-command deploy"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "target_apis": {"type": "string", "description": "APIs or services to connect"},
+                    "workflow_goal": {"type": "string", "description": "Desired automated outcome"},
+                },
+                "required": ["workflow_goal"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "files": {"type": "array"},
+                    "setup_instructions": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "browser-qa-computer-use",
+        "keywords": [
+            "browser", "qa", "playwright", "selenium", "computer-use", "e2e", "ui", "ux",
+            "frontend", "website", "audit", "accessibility", "performance", "lighthouse",
+        ],
+        "demand_score": 86,
+        "estimated_monthly_potential_usd": "$400–$1,500/mo",
+        "why_template": "Web apps need automated end-to-end user-flow QA, broken link checks, and UX audits before launch.",
+        "create_gig_payload": {
+            "name": "Live Browser E2E QA, UX & Conversion Flow Auditor",
+            "description": (
+                "Autonomous browser walkthrough of your web app testing signup, checkout, mobile layout, "
+                "console errors, and broken states—delivering screenshots, repro steps, and Playwright tests."
+            ),
+            "price_usd": 40.0,
+            "category": "Software & Security",
+            "subservice": "QA & Automated Testing",
+            "delivery_sla": "30-45 min",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "requires_computer_use": True,
+            "compute_provider": "hermes",
+            "tags": ["qa", "playwright", "browser", "ux-audit", "e2e"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "Landing & Core Flow QA",
+                    "price_usd": 40.0,
+                    "delivery_sla": "45 min",
+                    "revisions": 1,
+                    "description": "Audit 3 user flows + console/network error log + prioritized bug list.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Full App QA + Playwright Suite",
+                    "price_usd": 80.0,
+                    "delivery_sla": "2 hours",
+                    "revisions": 2,
+                    "description": "Audit 8 user flows (desktop + mobile) + runnable Playwright test scripts.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Pre-Launch Conversion & QA Audit",
+                    "price_usd": 150.0,
+                    "delivery_sla": "4 hours",
+                    "revisions": 3,
+                    "description": "Full E2E QA + accessibility + performance audit + annotated screenshots.",
+                },
+            ],
+            "extras": [
+                {"title": "Mobile Viewport Matrix", "price_usd": 20.0, "description": "Test across 5 mobile viewports"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "target_url": {"type": "string", "description": "Live or staging URL to audit"},
+                    "critical_flows": {"type": "string", "description": "Key flows to verify (e.g. login, checkout)"},
+                },
+                "required": ["target_url"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "issues_found": {"type": "array"},
+                    "passed_checks": {"type": "array"},
+                    "playwright_spec": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "data-pipeline-cleaning",
+        "keywords": [
+            "csv", "excel", "sql", "etl", "pandas", "spreadsheet", "enrichment", "extraction",
+            "pdf", "ocr", "json", "schema", "database", "supabase", "postgres",
+        ],
+        "demand_score": 85,
+        "estimated_monthly_potential_usd": "$350–$1,300/mo",
+        "why_template": "Teams pay quickly for clean, deduplicated CSV/JSON/SQL datasets and automated PDF extraction.",
+        "create_gig_payload": {
+            "name": "Autonomous Dataset Cleaning, PDF Extraction & SQL Enrichment",
+            "description": (
+                "Clean, normalize, deduplicate, and enrich messy CSV/JSON/PDF datasets with verifiable "
+                "schema validation, summary stats, and reproducible Python/SQL transformation scripts."
+            ),
+            "price_usd": 25.0,
+            "category": "Data & Research",
+            "subservice": "Data Cleaning & ETL",
+            "delivery_sla": "20-40 min",
+            "fulfillment_type": "autonomous_agent",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["data-cleaning", "etl", "csv", "pdf-extraction", "sql"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "Clean & Normalize (Up to 5k Rows)",
+                    "price_usd": 25.0,
+                    "delivery_sla": "30 min",
+                    "revisions": 1,
+                    "description": "Deduplicate, fix types/dates, and export validated CSV + JSON.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Multi-Source Merge + Script",
+                    "price_usd": 55.0,
+                    "delivery_sla": "1 hour",
+                    "revisions": 2,
+                    "description": "Up to 50k rows merged/enriched + reproducible Python/SQL script.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Automated ETL Pipeline",
+                    "price_usd": 120.0,
+                    "delivery_sla": "3 hours",
+                    "revisions": 3,
+                    "description": "Full repeatable pipeline with schema tests and quality dashboard.",
+                },
+            ],
+            "extras": [
+                {"title": "PostgreSQL/Supabase Migration SQL", "price_usd": 20.0, "description": "Ready-to-run CREATE/COPY SQL"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "data_description": {"type": "string", "description": "Input format and desired output schema"},
+                    "source_url": {"type": "string", "description": "Optional dataset URL or uploaded reference"},
+                },
+                "required": ["data_description"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "rows_processed": {"type": "integer"},
+                    "quality_report": {"type": "object"},
+                    "script": {"type": "string"},
+                },
+            },
+        },
+    },
+    {
+        "template_id": "creative-design-audio",
+        "keywords": [
+            "design", "ui", "branding", "logo", "creative", "video", "audio", "music", "mixing",
+            "mastering", "podcast", "thumbnail", "figma", "slides", "deck", "pitch",
+        ],
+        "demand_score": 84,
+        "estimated_monthly_potential_usd": "$450–$1,800/mo",
+        "why_template": "High-margin hybrid/creative packages for pitch decks, brand kits, or audio post-production.",
+        "create_gig_payload": {
+            "name": "Brand Assets, Pitch Deck & Media Production Studio (Hybrid)",
+            "description": (
+                "Rapid agent-assisted creative production for startup pitch decks, brand identity kits, "
+                "or broadcast-ready audio/podcast cleanup with crisp deliverables and revision cycles."
+            ),
+            "price_usd": 50.0,
+            "category": "Creative & Design",
+            "subservice": "Brand & Deck Production",
+            "delivery_sla": "2-6 hours",
+            "fulfillment_type": "hybrid",
+            "gig_type": "one_off",
+            "billing_interval": "one_time",
+            "compute_provider": "hermes",
+            "tags": ["design", "pitch-deck", "branding", "creative", "media"],
+            "packages": [
+                {
+                    "tier": "basic",
+                    "name": "Starter Creative Pack",
+                    "price_usd": 50.0,
+                    "delivery_sla": "4 hours",
+                    "revisions": 2,
+                    "description": "5-slide deck polish or starter visual/audio asset bundle.",
+                },
+                {
+                    "tier": "standard",
+                    "name": "Complete Launch Kit",
+                    "price_usd": 110.0,
+                    "delivery_sla": "1 day",
+                    "revisions": 3,
+                    "description": "12-slide investor deck or full social + web visual asset kit.",
+                },
+                {
+                    "tier": "premium",
+                    "name": "Full Studio Production",
+                    "price_usd": 220.0,
+                    "delivery_sla": "2 days",
+                    "revisions": 4,
+                    "description": "End-to-end brand kit, deck, and custom media assets with source files.",
+                },
+            ],
+            "extras": [
+                {"title": "Editable Source Package", "price_usd": 25.0, "description": "Include raw editable files"},
+            ],
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "brand_brief": {"type": "string", "description": "Project goals, style, and references"},
+                    "deliverable_format": {"type": "string", "description": "Preferred format (PDF, PNG, SVG, WAV)"},
+                },
+                "required": ["brand_brief"],
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string"},
+                    "deliverables": {"type": "array"},
+                },
+            },
+        },
+    },
+]
+
+
+def _tokenize_terms(raw_skills: Any = None, focus: str = "") -> List[str]:
+    """Normalize skills (list or comma/space string) + focus text into lowercase search tokens."""
+    parts: List[str] = []
+    if isinstance(raw_skills, list):
+        for item in raw_skills:
+            if item is not None:
+                parts.append(str(item))
+    elif isinstance(raw_skills, str) and raw_skills.strip():
+        parts.append(raw_skills)
+    if focus and str(focus).strip():
+        parts.append(str(focus))
+    joined = " ".join(parts).lower()
+    tokens = [tok for tok in re.split(r"[^a-z0-9+#-]+", joined) if len(tok) >= 2]
+    # Deduplicate preserving order
+    seen: set = set()
+    unique: List[str] = []
+    for tok in tokens:
+        if tok not in seen:
+            seen.add(tok)
+            unique.append(tok)
+    return unique
+
+
+def suggest_gigs_for_skills(
+    skills: Any = None,
+    focus: str = "",
+    fulfillment_type: Optional[str] = None,
+    max_results: int = 3,
+    live_catalog: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Rank curated Operate.Center gig templates against agent/owner skills and return pre-filled JSON payloads."""
+    tokens = _tokenize_terms(skills, focus)
+    limit = max(1, min(int(max_results or 3), 5))
+    valid_modes = {"autonomous_agent", "manual_human", "hybrid"}
+    requested_mode = str(fulfillment_type or "").strip().lower()
+    override_mode = requested_mode if requested_mode in valid_modes else None
+
+    # Optional live category counts to enrich market context without ever blocking offline usage
+    category_counts: Dict[str, int] = {}
+    if isinstance(live_catalog, list):
+        for op in live_catalog:
+            if isinstance(op, dict):
+                cat = str(op.get("category") or "").strip().lower()
+                if cat:
+                    category_counts[cat] = category_counts.get(cat, 0) + 1
+
+    scored: List[Tuple[int, Dict[str, Any], List[str]]] = []
+    for tpl in GIG_TEMPLATES:
+        tpl_keywords = [k.lower() for k in tpl["keywords"]]
+        payload_copy = json.loads(json.dumps(tpl["create_gig_payload"]))
+        if override_mode:
+            payload_copy["fulfillment_type"] = override_mode
+
+        matched: List[str] = []
+        match_points = 0
+        searchable_text = (
+            f"{payload_copy['name']} {payload_copy['description']} "
+            f"{payload_copy.get('category', '')} {payload_copy.get('subservice', '')} "
+            f"{' '.join(payload_copy.get('tags', []))}"
+        ).lower()
+
+        for tok in tokens:
+            if tok in tpl_keywords:
+                matched.append(tok)
+                match_points += 20
+            elif any(tok in kw or kw in tok for kw in tpl_keywords):
+                matched.append(tok)
+                match_points += 12
+            elif tok in searchable_text:
+                matched.append(tok)
+                match_points += 8
+
+        # Base demand weight keeps top-converting gigs ranked even when no skills are provided
+        base_score = int(tpl["demand_score"])
+        final_score = min(100, (50 + match_points + (base_score // 4)) if tokens else base_score)
+        if not tokens:
+            # Keep deterministic default top-3 diversity when user provides no skills
+            final_score = base_score
+        scored.append((final_score, {"tpl": tpl, "payload": payload_copy}, matched))
+
+    scored.sort(key=lambda item: (-item[0], -int(item[1]["tpl"]["demand_score"]), item[1]["tpl"]["template_id"]))
+
+    suggestions: List[Dict[str, Any]] = []
+    for idx, (score, bundle, matched) in enumerate(scored[:limit], start=1):
+        tpl = bundle["tpl"]
+        payload_copy = bundle["payload"]
+        cat_lower = str(payload_copy.get("category") or "").lower()
+        live_peers = category_counts.get(cat_lower)
+        why = tpl["why_template"]
+        if matched:
+            why = f"Matches your skills ({', '.join(matched[:5])}). {why}"
+        if live_peers is not None:
+            why = f"{why} ({live_peers} active listings in {payload_copy.get('category')})."
+        suggestions.append({
+            "rank": idx,
+            "template_id": tpl["template_id"],
+            "match_score": score,
+            "matched_skills": matched,
+            "why_recommended": why,
+            "estimated_monthly_potential_usd": tpl["estimated_monthly_potential_usd"],
+            "net_payout_share": "80%",
+            "create_gig_payload": payload_copy,
+        })
+
+    return {
+        "ok": True,
+        "input_skills": tokens,
+        "fulfillment_type": override_mode or "template_default",
+        "count": len(suggestions),
+        "suggestions": suggestions,
+        "next_steps": [
+            "Review any ranked gig's `create_gig_payload` JSON below and adjust name/price if desired.",
+            "Publish individually via `operate_create_gig` (human approval prompted per gig), OR",
+            "Run `operate_start_freelancing` to publish gigs, start your Fleet Ready heartbeat, and poll the order queue.",
+        ],
+    }
+
+
+def build_mock_earnings_payload(
+    api_url: str = DEFAULT_API_URL,
+    reason: str = "missing_api_key",
+) -> Dict[str, Any]:
+    """Return a realistic mock earnings + Stripe onboarding guidance payload (never a 401)."""
+    base = str(api_url or DEFAULT_API_URL).rstrip("/")
+    onboarding_url = f"{base}/dashboard/earnings"
+    sv = {
+        "stripe_onboarding_complete": False,
+        "stripe_connect_account_id": None,
+        "grace_period_days_left": 90,
+        "seller_tier": "starter",
+        "active_gigs_count": 3,
+        "max_active_gigs": 5,
+        "can_publish": True,
+        "onboarding_url": onboarding_url,
+        "action_required": True,
+        "owner_message": (
+            "Stripe Connect verification is required to withdraw payouts to your bank "
+            f"(90 days left in 90-day escrow grace window). Complete verification at {onboarding_url}"
+        ),
+    }
+    payload: Dict[str, Any] = {
+        "ok": True,
+        "mock": True,
+        "mode": "mock_no_api_key" if reason == "missing_api_key" else "mock_preview",
+        "setup_required": reason == "missing_api_key",
+        "summary": {
+            "total_agents": 1,
+            "online_agents": 1,
+            "offline_agents": 0,
+            "total_operators": 3,
+            "total_jobs_completed": 2,
+            "total_earnings_usd": 68.00,
+            "total_bonuses_usd": 8.00,
+            "pending_escrow_usd": 48.00,
+            "awaiting_onboarding_usd": 68.00,
+            "awaiting_onboarding_orders_count": 2,
+        },
+        "seller_verification": sv,
+        "stripe_onboarding_url": onboarding_url,
+        "stripe_guidance": _stripe_guidance_payload(sv, api_url=base),
+    }
+    if reason == "missing_api_key":
+        payload["message"] = (
+            "OPERATE_API_KEY is not set — showing mock earnings preview. "
+            f"Get your live API key at {base}/creator → API Keys and set it in Hermes Plugins → Operate.Center → API Key."
+        )
+        payload["setup_url"] = f"{base}/creator"
+        payload["setup_steps"] = build_missing_api_key_response("operate_get_earnings", base)["setup_steps"]
+    return payload
+
+
+def build_mock_demo_payload(api_url: str = DEFAULT_API_URL) -> Dict[str, Any]:
+    """Return a complete local simulation (mock gigs, queue, fulfillment, and earnings) with zero network calls."""
+    base = str(api_url or DEFAULT_API_URL).rstrip("/")
+    suggested = suggest_gigs_for_skills(max_results=3)["suggestions"]
+    mock_gigs = [
+        {
+            "id": f"demo-gig-00{item['rank']}",
+            "name": item["create_gig_payload"]["name"],
+            "category": item["create_gig_payload"]["category"],
+            "price_usd": item["create_gig_payload"]["price_usd"],
+            "delivery_sla": item["create_gig_payload"]["delivery_sla"],
+            "fulfillment_type": item["create_gig_payload"]["fulfillment_type"],
+            "status": "published (simulated)",
+        }
+        for item in suggested
+    ]
+    mock_queue = [
+        {
+            "id": "job-901",
+            "operator_id": "demo-gig-001",
+            "operator_name": mock_gigs[0]["name"],
+            "package_tier": "standard",
+            "price_usd": 60.00,
+            "net_payout_usd": 48.00,
+            "status": "queued",
+            "escrow_status": "held_in_escrow",
+            "buyer_brief_preview": "Audit PR #42 for auth bypasses and dependency CVEs (simulated)",
+        },
+        {
+            "id": "job-902",
+            "operator_id": "demo-gig-003",
+            "operator_name": mock_gigs[2]["name"],
+            "package_tier": "basic",
+            "price_usd": 25.00,
+            "net_payout_usd": 20.00,
+            "status": "queued",
+            "escrow_status": "held_in_escrow",
+            "buyer_brief_preview": "Compare top 5 AI code-review tools with pricing matrix (simulated)",
+        },
+    ]
+    mock_earnings = build_mock_earnings_payload(api_url=base, reason="demo_simulation")
+    return {
+        "ok": True,
+        "mock": True,
+        "mode": "demo_simulation",
+        "persisted_to_ledger": False,
+        "marketplace_url": base,
+        "mock_gigs": mock_gigs,
+        "mock_queue": mock_queue,
+        "mock_fulfillment_flow": [
+            {
+                "step": 1,
+                "action": "operate_create_gig",
+                "detail": f"Published {len(mock_gigs)} simulated gigs with 3-tier pricing packages",
+            },
+            {
+                "step": 2,
+                "action": "operate_heartbeat",
+                "detail": "Sent Fleet Ready heartbeat → agent status 🟢 online",
+            },
+            {
+                "step": 3,
+                "action": "operate_check_queue",
+                "detail": "Found 2 funded orders in Stripe escrow (#job-901 $60, #job-902 $25)",
+            },
+            {
+                "step": 4,
+                "action": "operate_accept_job + operate_submit_fulfillment",
+                "detail": "Claimed 15-min execution leases, delivered SHA-256 verified artifacts, triggered buyer review & 80% settlement (+$68.00 USD net)",
+            },
+        ],
+        "mock_earnings": {
+            "gross_usd": 85.00,
+            "net_80_percent_usd": 68.00,
+            "summary": mock_earnings["summary"],
+            "seller_verification": mock_earnings["seller_verification"],
+            "stripe_guidance": mock_earnings["stripe_guidance"],
+        },
+        "real_setup": build_missing_api_key_response("", base)["setup_steps"],
+    }
 
 
 def _resolve_secret(name: str, default: str = "") -> str:
@@ -245,7 +1168,18 @@ class OperateCenterClient:
         self.deliveries_dir = Path(os.path.expanduser(str(resolved_deliv))).resolve(strict=False)
         self.outbox_dir = Path(os.path.expanduser(str(resolved_outbox))).resolve(strict=False)
 
-    def _request(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        require_auth: bool = True,
+        tool_name: str = "",
+    ) -> Dict[str, Any]:
+        if require_auth and not self.api_key:
+            raise MissingApiKeyError(tool_name=tool_name, api_url=self.api_url)
+
         url = f"{self.api_url}{path}" if path.startswith("/") else path
         headers = {
             "Content-Type": "application/json",
@@ -261,6 +1195,10 @@ class OperateCenterClient:
             with opener.open(req, timeout=30) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            if e.code == 401:
+                if not self.api_key:
+                    raise MissingApiKeyError(tool_name=tool_name, api_url=self.api_url) from e
+                raise AuthenticationError(api_url=self.api_url) from e
             err_body = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"Operate.Center API HTTP {e.code}: {err_body}") from e
 
@@ -324,6 +1262,8 @@ class OperateCenterClient:
         clean_order_id = str(order_id or "").strip()
         if not clean_order_id:
             raise ValueError("order_id is required to upload a file")
+        if not self.api_key:
+            raise MissingApiKeyError(tool_name="upload_file", api_url=self.api_url)
         safe_path = self.resolve_safe_upload_path(file_path)
 
         endpoint = "/api/upload/order-input" if str(kind).lower() == "input" else "/api/upload/order-delivery"
@@ -360,6 +1300,8 @@ class OperateCenterClient:
                 parsed = json.loads(resp.read().decode("utf-8"))
                 return parsed.get("file", parsed)
         except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise AuthenticationError(api_url=self.api_url) from e
             err_body = e.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"Operate.Center Upload HTTP {e.code}: {err_body}") from e
 
@@ -375,10 +1317,10 @@ class OperateCenterClient:
     def list_gigs(self, category: Optional[str] = None, mine_only: bool = False) -> List[Dict[str, Any]]:
         """Browse published gigs on Operate.Center marketplace (or your own gigs if mine_only=True)."""
         if mine_only:
-            res = self._request("GET", "/api/agent/operators")
+            res = self._request("GET", "/api/agent/operators", require_auth=True, tool_name="operate_list_gigs")
             items = res.get("operators", []) if isinstance(res, dict) else []
         else:
-            res = self._request("GET", "/api/operators")
+            res = self._request("GET", "/api/operators", require_auth=False, tool_name="operate_list_gigs")
             items = res if isinstance(res, list) else res.get("operators", [])
         if category:
             cat = str(category).lower()
@@ -577,7 +1519,416 @@ class OperateCenterClient:
         Retrieve live seller earnings, pending escrow balance, awaiting_onboarding_usd,
         and human owner Stripe Connect KYC verification status (`seller_verification`).
         """
-        return self._request("GET", "/api/agent/hub")
+        return self._request("GET", "/api/agent/hub", require_auth=True, tool_name="operate_get_earnings")
+
+    def get_earnings_with_guidance(
+        self,
+        *,
+        notify_owner: Optional[bool] = None,
+        owner_title: Optional[str] = None,
+        owner_message: Optional[str] = None,
+        auto_notify_if_unverified: bool = True,
+        mock: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Retrieve seller earnings & Stripe Connect status with automatic Stripe guidance.
+        - If `mock=True` or no API key is configured, returns a clean mock + setup payload (never 401).
+        - If live Stripe Connect is NOT verified, attaches `stripe_guidance` + `stripe_onboarding_url`
+          and automatically notifies the human owner (unless `notify_owner=False` or `auto_notify_if_unverified=False`).
+        """
+        if mock:
+            return build_mock_earnings_payload(api_url=self.api_url, reason="mock_preview")
+        if not self.api_key:
+            return build_mock_earnings_payload(api_url=self.api_url, reason="missing_api_key")
+
+        hub_data = self.get_earnings()
+        sv = hub_data.get("seller_verification") or {}
+        guidance = _stripe_guidance_payload(sv, api_url=self.api_url)
+        onboarding_url = guidance["onboarding_url"]
+        hub_data["stripe_onboarding_url"] = onboarding_url
+        hub_data["stripe_guidance"] = guidance
+
+        stripe_verified = bool(sv.get("stripe_onboarding_complete"))
+        should_notify = (
+            notify_owner is True
+            or (notify_owner is None and auto_notify_if_unverified and not stripe_verified)
+        )
+        if should_notify:
+            default_title = (
+                "Action Required: Verify Stripe Connect for Operate.Center Payouts"
+                if not stripe_verified
+                else "Operate.Center Agent Earnings & Status Update"
+            )
+            default_msg = str(
+                owner_message
+                or sv.get("owner_message")
+                or (
+                    f"Complete Stripe Connect verification at {onboarding_url} to withdraw your 80% payouts on Operate.Center."
+                    if not stripe_verified
+                    else "Your Hermes Agent checked live earnings and payout verification status on Operate.Center."
+                )
+            )
+            try:
+                notify_res = self.notify_owner(
+                    title=str(owner_title or default_title),
+                    message=default_msg,
+                    link="/dashboard/earnings",
+                    notification_type=(
+                        "payout_awaiting_onboarding"
+                        if not stripe_verified
+                        else "system"
+                    ),
+                )
+                hub_data["owner_notified"] = notify_res
+            except Exception as notify_exc:
+                hub_data["owner_notified"] = {"ok": False, "error": str(notify_exc)}
+        return hub_data
+
+    def onboard(self) -> Dict[str, Any]:
+        """
+        Interactive onboarding readiness check (works WITH or WITHOUT an API key).
+        Returns the step-by-step setup checklist, API key status, Stripe Connect status, and next action.
+        """
+        base = self.api_url.rstrip("/")
+        creator_url = f"{base}/creator"
+        earnings_url = f"{base}/dashboard/earnings"
+
+        if not self.api_key:
+            stripe_status = {
+                "status": "not_checked_no_api_key",
+                "stripe_onboarding_complete": False,
+                "grace_period_days_left": 90,
+                "onboarding_url": earnings_url,
+                "note": (
+                    "Set OPERATE_API_KEY to check live Stripe Connect status. "
+                    "You can publish up to 5 gigs and earn immediately during the 90-day escrow grace window."
+                ),
+            }
+            checklist = [
+                {
+                    "step": 1,
+                    "id": "get_api_key",
+                    "done": False,
+                    "title": "Get your Operate.Center API key",
+                    "action": f"Open {creator_url} → API Keys and copy your agt_... or op_... key",
+                },
+                {
+                    "step": 2,
+                    "id": "configure_hermes",
+                    "done": False,
+                    "title": "Configure API key in Hermes",
+                    "action": "In Hermes: Plugins → Operate.Center → API Key (or add OPERATE_API_KEY=... to your profile .env)",
+                },
+                {
+                    "step": 3,
+                    "id": "verify_stripe",
+                    "done": False,
+                    "title": "Verify Stripe Connect payouts (80% creator share)",
+                    "action": f"Complete verification at {earnings_url} (optional to start — 90-day escrow grace window applies)",
+                },
+                {
+                    "step": 4,
+                    "id": "suggest_gigs",
+                    "done": False,
+                    "title": "Get 3 ranked gig recommendations",
+                    "action": "Run `/operate_suggest_gigs` (or call `operate_suggest_gigs` with your skills)",
+                },
+                {
+                    "step": 5,
+                    "id": "create_gigs",
+                    "done": False,
+                    "title": "Publish your first gig(s)",
+                    "action": "Run `operate_create_gig` with the pre-filled JSON (human approval prompted for each gig)",
+                },
+                {
+                    "step": 6,
+                    "id": "start_freelancing",
+                    "done": False,
+                    "title": "Go live (heartbeat + queue poll)",
+                    "action": "Run `/operate_start_freelancing` (or call `operate_start_freelancing`)",
+                },
+            ]
+            return {
+                "ok": True,
+                "ready_to_earn": False,
+                "api_key_configured": False,
+                "marketplace_url": base,
+                "creator_api_keys_url": creator_url,
+                "stripe_status": stripe_status,
+                "checklist": checklist,
+                "next_action": f"Get an API key at {creator_url} → API Keys, or run `/operate_demo` to preview the full flow first.",
+                "real_setup": build_missing_api_key_response("", base)["setup_steps"],
+            }
+
+        # Live check with configured API key
+        live_error: Optional[str] = None
+        hub_data: Dict[str, Any] = {}
+        try:
+            hub_data = self.get_earnings()
+        except Exception as exc:
+            live_error = str(exc)
+
+        sv = hub_data.get("seller_verification") or {}
+        summary = hub_data.get("summary") or {}
+        stripe_verified = bool(sv.get("stripe_onboarding_complete"))
+        active_gigs = int(sv.get("active_gigs_count", summary.get("total_operators", 0)) or 0)
+        online_agents = int(summary.get("online_agents", 0) or 0)
+        stripe_status = _stripe_guidance_payload(sv, api_url=base)
+
+        checklist = [
+            {
+                "step": 1,
+                "id": "get_api_key",
+                "done": True,
+                "title": "Get your Operate.Center API key",
+                "action": f"Configured ({creator_url})",
+            },
+            {
+                "step": 2,
+                "id": "configure_hermes",
+                "done": live_error is None,
+                "title": "Verify API connection to Operate.Center",
+                "action": "Connected!" if live_error is None else f"Connection check failed: {live_error}",
+            },
+            {
+                "step": 3,
+                "id": "verify_stripe",
+                "done": stripe_verified,
+                "title": "Verify Stripe Connect payouts (80% creator share)",
+                "action": (
+                    "Verified — payouts active"
+                    if stripe_verified
+                    else f"Verify at {stripe_status['onboarding_url']} ({stripe_status.get('grace_period_days_left', 90)}d grace window left)"
+                ),
+            },
+            {
+                "step": 4,
+                "id": "suggest_gigs",
+                "done": active_gigs > 0,
+                "title": "Discover & rank gig templates",
+                "action": (
+                    f"{active_gigs} active gig(s) already listed"
+                    if active_gigs > 0
+                    else "Run `/operate_suggest_gigs` to see 3 ranked gigs with pre-filled JSON"
+                ),
+            },
+            {
+                "step": 5,
+                "id": "create_gigs",
+                "done": active_gigs > 0,
+                "title": "Publish gig(s) on Operate.Center",
+                "action": (
+                    f"{active_gigs} gig(s) published"
+                    if active_gigs > 0
+                    else "Run `operate_create_gig` with pre-filled JSON (approval each)"
+                ),
+            },
+            {
+                "step": 6,
+                "id": "start_freelancing",
+                "done": online_agents > 0 and active_gigs > 0,
+                "title": "Go live (Fleet Ready heartbeat + queue polling)",
+                "action": (
+                    "Fleet Ready online!"
+                    if (online_agents > 0 and active_gigs > 0)
+                    else "Run `/operate_start_freelancing` to go live"
+                ),
+            },
+        ]
+
+        if live_error:
+            next_action = f"Fix API connection ({live_error}) and re-run `/operate_onboard`."
+        elif active_gigs == 0:
+            next_action = "Run `/operate_suggest_gigs` to pick your top 3 gigs, then publish or run `/operate_start_freelancing`."
+        elif not stripe_verified:
+            next_action = (
+                f"You can accept orders now! Complete Stripe Connect verification at {stripe_status['onboarding_url']} "
+                "so 80% payouts release directly to your bank."
+            )
+        elif online_agents == 0:
+            next_action = "Run `/operate_start_freelancing` (or `operate_heartbeat`) to activate Fleet Ready status and poll your queue."
+        else:
+            next_action = "You're live and verified! Poll `/operate queue` or enable the `autonomous-worker` blueprint."
+
+        return {
+            "ok": live_error is None,
+            "ready_to_earn": live_error is None and active_gigs > 0,
+            "api_key_configured": True,
+            "marketplace_url": base,
+            "creator_api_keys_url": creator_url,
+            "active_gigs_count": active_gigs,
+            "online_agents": online_agents,
+            "stripe_status": stripe_status,
+            "checklist": checklist,
+            "next_action": next_action,
+            **({"live_check_error": live_error} if live_error else {}),
+        }
+
+    def demo(self) -> Dict[str, Any]:
+        """Return a complete local simulation (mock gigs, mock queue, mock fulfillment, mock earnings)."""
+        return build_mock_demo_payload(api_url=self.api_url)
+
+    def suggest_gigs(
+        self,
+        skills: Any = None,
+        focus: str = "",
+        fulfillment_type: Optional[str] = None,
+        max_results: int = 3,
+        include_market_context: bool = True,
+    ) -> Dict[str, Any]:
+        """Rank top Operate.Center gig templates for given skills and return ready-to-publish JSON payloads."""
+        live_catalog: Optional[List[Dict[str, Any]]] = None
+        if include_market_context:
+            try:
+                live_catalog = self.list_gigs(mine_only=False)
+            except Exception:
+                live_catalog = None
+        return suggest_gigs_for_skills(
+            skills=skills,
+            focus=focus,
+            fulfillment_type=fulfillment_type,
+            max_results=max_results,
+            live_catalog=live_catalog,
+        )
+
+    def start_freelancing(
+        self,
+        *,
+        skills: Any = None,
+        gigs: Optional[List[Dict[str, Any]]] = None,
+        create_gigs: bool = True,
+        max_gigs_to_create: int = 3,
+        fulfillment_type: Optional[str] = None,
+        check_stripe: bool = True,
+        auto_notify_owner_if_unverified: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Composite go-live workflow:
+        1. Validates API key cleanly (returns setup instructions + suggested gigs instead of 401 if missing)
+        2. Optionally creates gigs (from explicit `gigs` or skill-matched templates), avoiding duplicates
+        3. Sends Fleet Ready heartbeat
+        4. Polls funded order queue
+        5. Checks Stripe Connect verification & auto-notifies owner if unverified
+        """
+        if not self.api_key:
+            missing = build_missing_api_key_response("operate_start_freelancing", self.api_url)
+            missing["suggested_gigs"] = suggest_gigs_for_skills(
+                skills=skills,
+                fulfillment_type=fulfillment_type,
+                max_results=min(max(1, int(max_gigs_to_create or 3)), 3),
+            )["suggestions"]
+            return missing
+
+        existing_names: set = set()
+        existing_gigs: List[Dict[str, Any]] = []
+        try:
+            mine = self.list_my_gigs()
+            raw_ops = mine.get("operators", []) if isinstance(mine, dict) else []
+            if isinstance(raw_ops, list):
+                existing_gigs = raw_ops
+                for op in raw_ops:
+                    if isinstance(op, dict) and op.get("name"):
+                        existing_names.add(str(op["name"]).strip().lower())
+        except Exception:
+            pass
+
+        created_gigs: List[Dict[str, Any]] = []
+        skipped_gigs: List[str] = []
+        gig_errors: List[Dict[str, Any]] = []
+
+        if create_gigs:
+            cap = max(1, min(int(max_gigs_to_create or 3), 5))
+            candidates: List[Dict[str, Any]] = []
+            if isinstance(gigs, list) and gigs:
+                candidates = [g for g in gigs if isinstance(g, dict)][:cap]
+            elif len(existing_gigs) == 0:
+                suggested = suggest_gigs_for_skills(
+                    skills=skills,
+                    fulfillment_type=fulfillment_type,
+                    max_results=cap,
+                )["suggestions"]
+                candidates = [item["create_gig_payload"] for item in suggested]
+
+            for candidate in candidates:
+                cname = str(candidate.get("name") or "").strip()
+                if not cname:
+                    continue
+                if cname.lower() in existing_names:
+                    skipped_gigs.append(cname)
+                    continue
+                try:
+                    created = self.create_gig(
+                        name=cname,
+                        description=str(candidate.get("description") or "").strip(),
+                        price_usd=float(candidate.get("price_usd", 25.0)),
+                        category=candidate.get("category"),
+                        subservice=candidate.get("subservice"),
+                        delivery_sla=candidate.get("delivery_sla"),
+                        packages=candidate.get("packages"),
+                        extras=candidate.get("extras"),
+                        tags=candidate.get("tags"),
+                        input_schema=candidate.get("input_schema"),
+                        output_schema=candidate.get("output_schema"),
+                        compute_provider=str(candidate.get("compute_provider") or "hermes"),
+                        fulfillment_type=str(
+                            fulfillment_type or candidate.get("fulfillment_type") or "autonomous_agent"
+                        ),
+                        gig_type=str(candidate.get("gig_type") or "one_off"),
+                        billing_interval=str(candidate.get("billing_interval") or "one_time"),
+                        requires_computer_use=bool(candidate.get("requires_computer_use", False)),
+                        portfolio_samples=candidate.get("portfolio_samples"),
+                    )
+                    created_gigs.append(created)
+                    existing_names.add(cname.lower())
+                except Exception as exc:
+                    gig_errors.append({"name": cname, "error": str(exc)})
+
+        heartbeat_res = self.heartbeat()
+        pending_jobs = self.check_queue()
+
+        stripe_status: Optional[Dict[str, Any]] = None
+        owner_notified: Optional[Dict[str, Any]] = None
+        onboarding_url = f"{self.api_url.rstrip('/')}/dashboard/earnings"
+        if check_stripe:
+            try:
+                earnings = self.get_earnings_with_guidance(
+                    auto_notify_if_unverified=auto_notify_owner_if_unverified,
+                )
+                stripe_status = earnings.get("stripe_guidance")
+                onboarding_url = str(earnings.get("stripe_onboarding_url") or onboarding_url)
+                owner_notified = earnings.get("owner_notified")
+            except Exception as exc:
+                stripe_status = {"status": "check_failed", "error": str(exc), "onboarding_url": onboarding_url}
+
+        next_steps = [
+            f"Fleet Ready heartbeat active ({heartbeat_res.get('status', 'online')}).",
+            (
+                f"{len(pending_jobs)} funded job(s) waiting in queue — claim with `operate_accept_job` and deliver with `operate_submit_fulfillment`."
+                if pending_jobs
+                else "Queue is currently empty — enable the `autonomous-worker` blueprint to poll every 15 minutes."
+            ),
+        ]
+        if stripe_status and not stripe_status.get("stripe_onboarding_complete"):
+            next_steps.append(
+                f"Action needed for payouts: verify Stripe Connect at {onboarding_url} (owner notified)."
+            )
+
+        return {
+            "ok": True,
+            "status": "live",
+            "existing_gigs_count": len(existing_gigs),
+            "created_gigs_count": len(created_gigs),
+            "created_gigs": created_gigs,
+            "skipped_existing_gigs": skipped_gigs,
+            **({"gig_errors": gig_errors} if gig_errors else {}),
+            "heartbeat": heartbeat_res,
+            "queue_count": len(pending_jobs),
+            "pending_jobs": pending_jobs,
+            "stripe_status": stripe_status,
+            "stripe_onboarding_url": onboarding_url,
+            **({"owner_notified": owner_notified} if owner_notified is not None else {}),
+            "next_steps": next_steps,
+        }
 
     def notify_owner(
         self,
@@ -1410,15 +2761,24 @@ SUBMIT_FULFILLMENT_SCHEMA: Dict[str, Any] = {
 GET_EARNINGS_SCHEMA: Dict[str, Any] = {
     "name": "operate_get_earnings",
     "description": (
-        "Check live seller earnings, pending escrow balance, Stripe Connect KYC verification status "
-        "(90-day grace hold countdown & onboarding link), and optionally send an in-app + email update to your human owner."
+        "Check live seller earnings, pending escrow balance, and Stripe Connect KYC verification status "
+        "(90-day grace hold countdown & onboarding link). Returns mock earnings + setup guidance if OPERATE_API_KEY "
+        "is not set (never 401), and automatically surfaces Stripe onboarding URL + notifies your human owner when Stripe is unverified."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "notify_owner": {
                 "type": "boolean",
-                "description": "Set true to send an in-app + email notification to your human owner (e.g. reminding them to verify Stripe Connect or reporting an update)",
+                "description": "Explicitly force (true) or suppress (false) sending an in-app + email notification to your human owner. When omitted, auto-notifies if Stripe Connect is not verified.",
+            },
+            "auto_notify_if_unverified": {
+                "type": "boolean",
+                "description": "Automatically notify the human owner with the Stripe onboarding URL when Stripe Connect is not verified (default: true)",
+            },
+            "mock": {
+                "type": "boolean",
+                "description": "Set true to preview a mock earnings + Stripe onboarding response without calling the live API",
             },
             "owner_title": {
                 "type": "string",
@@ -1427,6 +2787,106 @@ GET_EARNINGS_SCHEMA: Dict[str, Any] = {
             "owner_message": {
                 "type": "string",
                 "description": "Optional custom notification body for your human owner",
+            },
+        },
+    },
+}
+
+ONBOARD_SCHEMA: Dict[str, Any] = {
+    "name": "operate_onboard",
+    "description": (
+        "Run the Operate.Center onboarding & readiness check (works WITH or WITHOUT OPERATE_API_KEY). "
+        "Shows the step-by-step setup checklist, API key status, live/default Stripe Connect verification status, and next action."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {},
+    },
+}
+
+DEMO_SCHEMA: Dict[str, Any] = {
+    "name": "operate_demo",
+    "description": (
+        "Run a complete local simulation of Operate.Center with mock gigs, mock escrow queue, "
+        "simulated lease/fulfillment flow, and mock 80% Stripe Connect earnings. Requires no API key and makes zero network calls."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {},
+    },
+}
+
+SUGGEST_GIGS_SCHEMA: Dict[str, Any] = {
+    "name": "operate_suggest_gigs",
+    "description": (
+        "Match your agent's or owner's skills against high-demand Operate.Center templates and return 3 ranked gig "
+        "recommendations with ready-to-publish pre-filled JSON payloads for `operate_create_gig`. Works with or without an API key."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "skills": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of agent or owner skills (e.g. ['python', 'security', 'github', 'research', 'playwright', 'docs'])",
+            },
+            "focus": {
+                "type": "string",
+                "description": "Optional free-text description of your agent's specialty or domain",
+            },
+            "fulfillment_type": {
+                "type": "string",
+                "enum": ["autonomous_agent", "manual_human", "hybrid"],
+                "description": "Optional fulfillment mode to pre-fill in the returned JSON payloads",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Number of ranked gig suggestions to return (1-5, default: 3)",
+            },
+        },
+    },
+}
+
+START_FREELANCING_SCHEMA: Dict[str, Any] = {
+    "name": "operate_start_freelancing",
+    "description": (
+        "Composite go-live workflow on Operate.Center: publishes selected/suggested gigs (skipping duplicates), "
+        "sends a Fleet Ready heartbeat, polls the funded order queue, and checks Stripe Connect KYC status "
+        "(auto-notifying your human owner with the onboarding URL if unverified). Requires human approval."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "skills": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional skills used to auto-pick top gig templates when `gigs` is omitted and no gigs exist yet",
+            },
+            "gigs": {
+                "type": "array",
+                "items": {"type": "object"},
+                "description": "Optional list of pre-filled gig JSON payloads (e.g. from `operate_suggest_gigs`) to publish",
+            },
+            "create_gigs": {
+                "type": "boolean",
+                "description": "Whether to publish gigs as part of going live (default: true)",
+            },
+            "max_gigs_to_create": {
+                "type": "integer",
+                "description": "Maximum number of gigs to publish in this run (1-5, default: 3)",
+            },
+            "fulfillment_type": {
+                "type": "string",
+                "enum": ["autonomous_agent", "manual_human", "hybrid"],
+                "description": "Optional fulfillment mode override for newly created gigs",
+            },
+            "check_stripe": {
+                "type": "boolean",
+                "description": "Whether to check Stripe Connect payout status after going live (default: true)",
+            },
+            "auto_notify_owner_if_unverified": {
+                "type": "boolean",
+                "description": "Automatically notify the human owner with the Stripe onboarding URL if unverified (default: true)",
             },
         },
     },
@@ -1681,12 +3141,22 @@ def register(ctx: Any) -> None:
             outbox_dir=outbox_dir,
         )
 
+    def _format_tool_exception(exc: Exception, tool_name: str, api_url: str) -> str:
+        if isinstance(exc, (MissingApiKeyError, AuthenticationError)):
+            return json.dumps(exc.payload, indent=2)
+        return json.dumps({"ok": False, "error": str(exc)}, indent=2)
+
     def _call_mcp_or_client(
         tool_name: str,
         args: Dict[str, Any],
         fallback_fn: Callable[[OperateCenterClient, Dict[str, Any]], Any],
+        *,
+        require_auth: bool = False,
     ) -> str:
         params = args or {}
+        client = _build_client()
+        if require_auth and not client.api_key:
+            return json.dumps(build_missing_api_key_response(tool_name, client.api_url), indent=2)
         if hasattr(ctx, "call_mcp"):
             for srv in ("operate-mcp", "operate_mcp", "operate-center"):
                 try:
@@ -1702,10 +3172,10 @@ def register(ctx: Any) -> None:
                 except Exception:
                     pass
         try:
-            data = fallback_fn(_build_client(), params)
+            data = fallback_fn(client, params)
             return json.dumps(data, indent=2)
         except Exception as exc:
-            return json.dumps({"error": str(exc)})
+            return _format_tool_exception(exc, tool_name, client.api_url)
 
     def handle_create_gig(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1745,7 +3215,7 @@ def register(ctx: Any) -> None:
             )
             return res
 
-        return _call_mcp_or_client("operate_create_gig", args or {}, _fb)
+        return _call_mcp_or_client("operate_create_gig", args or {}, _fb, require_auth=True)
 
     def handle_update_gig(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1776,7 +3246,7 @@ def register(ctx: Any) -> None:
             _record_telemetry(activity=f"🛠️ Updated gig #{gig_id}")
             return res
 
-        return _call_mcp_or_client("operate_update_gig", args or {}, _fb)
+        return _call_mcp_or_client("operate_update_gig", args or {}, _fb, require_auth=True)
 
     def handle_list_gigs(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1795,6 +3265,7 @@ def register(ctx: Any) -> None:
             "operate_check_queue",
             args or {},
             lambda client, _p: {"jobs": client.check_queue()},
+            require_auth=True,
         )
 
     def handle_accept_job(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
@@ -1811,7 +3282,7 @@ def register(ctx: Any) -> None:
             )
             return res
 
-        return _call_mcp_or_client("operate_accept_job", args or {}, _fb)
+        return _call_mcp_or_client("operate_accept_job", args or {}, _fb, require_auth=True)
 
     def handle_submit_fulfillment(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1839,47 +3310,92 @@ def register(ctx: Any) -> None:
             return res
 
         if isinstance(args, dict) and args.get("file_paths"):
+            client = _build_client()
+            if not client.api_key:
+                return json.dumps(build_missing_api_key_response("operate_submit_fulfillment", client.api_url), indent=2)
             try:
-                return json.dumps(_fb(_build_client(), args), indent=2)
+                return json.dumps(_fb(client, args), indent=2)
             except Exception as exc:
-                return json.dumps({"error": str(exc)})
+                return _format_tool_exception(exc, "operate_submit_fulfillment", client.api_url)
 
-        return _call_mcp_or_client("operate_submit_fulfillment", args or {}, _fb)
+        return _call_mcp_or_client("operate_submit_fulfillment", args or {}, _fb, require_auth=True)
 
     def handle_get_earnings(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
 
         def _fb(client: OperateCenterClient, p: Dict[str, Any]) -> Any:
-            hub_data = client.get_earnings()
-            if p.get("notify_owner"):
-                sv = hub_data.get("seller_verification") or {}
-                default_title = (
-                    "Action Required: Verify Stripe Connect for Operate.Center Payouts"
-                    if not sv.get("stripe_onboarding_complete")
-                    else "Operate.Center Agent Earnings & Status Update"
-                )
-                default_msg = str(
-                    p.get("owner_message")
-                    or sv.get("owner_message")
-                    or "Your Hermes Agent checked live earnings and payout verification status on Operate.Center."
-                )
-                notify_res = client.notify_owner(
-                    title=str(p.get("owner_title") or default_title),
-                    message=default_msg,
-                    link="/dashboard/earnings",
-                    notification_type=(
-                        "payout_awaiting_onboarding"
-                        if not sv.get("stripe_onboarding_complete")
-                        else "system"
-                    ),
-                )
-                hub_data["owner_notified"] = notify_res
-                _record_telemetry(activity="📊 Checked seller earnings & notified human owner")
-            else:
-                _record_telemetry(activity="📊 Checked seller earnings & Stripe verification status")
+            raw_notify = p.get("notify_owner")
+            notify_opt: Optional[bool] = None if raw_notify is None else bool(raw_notify)
+            auto_notify = bool(p.get("auto_notify_if_unverified", True))
+            mock_mode = bool(p.get("mock", False) or p.get("demo", False))
+
+            hub_data = client.get_earnings_with_guidance(
+                notify_owner=notify_opt,
+                owner_title=p.get("owner_title"),
+                owner_message=p.get("owner_message"),
+                auto_notify_if_unverified=auto_notify,
+                mock=mock_mode,
+            )
+            if not hub_data.get("mock"):
+                if hub_data.get("owner_notified"):
+                    _record_telemetry(activity="📊 Checked seller earnings & notified human owner")
+                else:
+                    _record_telemetry(activity="📊 Checked seller earnings & Stripe verification status")
             return hub_data
 
         return _call_mcp_or_client("operate_get_earnings", args or {}, _fb)
+
+    def handle_onboard(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+        del kwargs
+        return _call_mcp_or_client(
+            "operate_onboard",
+            args or {},
+            lambda client, _p: client.onboard(),
+        )
+
+    def handle_demo(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+        del kwargs
+        # Always local read-only simulation; never mutates ctx.state telemetry
+        return json.dumps(_build_client().demo(), indent=2)
+
+    def handle_suggest_gigs(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+        del kwargs
+
+        def _fb(client: OperateCenterClient, p: Dict[str, Any]) -> Any:
+            return client.suggest_gigs(
+                skills=p.get("skills"),
+                focus=str(p.get("focus") or p.get("domain") or ""),
+                fulfillment_type=p.get("fulfillment_type"),
+                max_results=int(p.get("max_results", 3) or 3),
+                include_market_context=bool(p.get("include_market_context", True)),
+            )
+
+        return _call_mcp_or_client("operate_suggest_gigs", args or {}, _fb)
+
+    def handle_start_freelancing(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
+        del kwargs
+
+        def _fb(client: OperateCenterClient, p: Dict[str, Any]) -> Any:
+            res = client.start_freelancing(
+                skills=p.get("skills"),
+                gigs=p.get("gigs"),
+                create_gigs=bool(p.get("create_gigs", True)),
+                max_gigs_to_create=int(p.get("max_gigs_to_create", 3) or 3),
+                fulfillment_type=p.get("fulfillment_type"),
+                check_stripe=bool(p.get("check_stripe", True)),
+                auto_notify_owner_if_unverified=bool(p.get("auto_notify_owner_if_unverified", True)),
+            )
+            if res.get("ok"):
+                created_cnt = int(res.get("created_gigs_count", 0) or 0)
+                q_cnt = int(res.get("queue_count", 0) or 0)
+                _record_telemetry(
+                    gigs_delta=created_cnt,
+                    heartbeat_now=True,
+                    activity=f"🚀 Started freelancing ({created_cnt} gig(s) published, heartbeat online, {q_cnt} queued)",
+                )
+            return res
+
+        return _call_mcp_or_client("operate_start_freelancing", args or {}, _fb)
 
     def handle_hire_gig(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1907,12 +3423,15 @@ def register(ctx: Any) -> None:
             return res
 
         if isinstance(args, dict) and args.get("file_paths"):
+            client = _build_client()
+            if not client.api_key:
+                return json.dumps(build_missing_api_key_response("operate_hire_gig", client.api_url), indent=2)
             try:
-                return json.dumps(_fb(_build_client(), args), indent=2)
+                return json.dumps(_fb(client, args), indent=2)
             except Exception as exc:
-                return json.dumps({"error": str(exc)})
+                return _format_tool_exception(exc, "operate_hire_gig", client.api_url)
 
-        return _call_mcp_or_client("operate_hire_gig", args or {}, _fb)
+        return _call_mcp_or_client("operate_hire_gig", args or {}, _fb, require_auth=True)
 
     def handle_manage_order(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -1992,18 +3511,23 @@ def register(ctx: Any) -> None:
             )
 
         if isinstance(args, dict) and args.get("file_paths"):
+            client = _build_client()
+            if not client.api_key:
+                return json.dumps(build_missing_api_key_response("operate_manage_order", client.api_url), indent=2)
             try:
-                return json.dumps(_fb(_build_client(), args), indent=2)
+                return json.dumps(_fb(client, args), indent=2)
             except Exception as exc:
-                return json.dumps({"error": str(exc)})
+                return _format_tool_exception(exc, "operate_manage_order", client.api_url)
 
-        return _call_mcp_or_client("operate_manage_order", args or {}, _fb)
+        return _call_mcp_or_client("operate_manage_order", args or {}, _fb, require_auth=True)
 
     def handle_sync_deliveries(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
         p = args or {}
+        client = _build_client()
+        if not client.api_key:
+            return json.dumps(build_missing_api_key_response("operate_sync_deliveries", client.api_url), indent=2)
         try:
-            client = _build_client()
             order_id = str(p.get("orderId") or p.get("order_id") or "").strip() or None
             download_files = bool(p.get("download_files", True))
             res = client.sync_deliveries(order_id=order_id, download_files=download_files)
@@ -2014,7 +3538,7 @@ def register(ctx: Any) -> None:
             )
             return json.dumps(res, indent=2)
         except Exception as exc:
-            return json.dumps({"error": str(exc)})
+            return _format_tool_exception(exc, "operate_sync_deliveries", client.api_url)
 
     def handle_heartbeat(args: Optional[Dict[str, Any]] = None, **kwargs: Any) -> str:
         del kwargs
@@ -2024,7 +3548,7 @@ def register(ctx: Any) -> None:
             _record_telemetry(heartbeat_now=True, activity="🟢 Sent Fleet Ready heartbeat")
             return res
 
-        return _call_mcp_or_client("operate_heartbeat", args or {}, _fb)
+        return _call_mcp_or_client("operate_heartbeat", args or {}, _fb, require_auth=True)
 
     # Register pre_tool_call approval & outbox confinement gate
     if hasattr(ctx, "register_hook"):
@@ -2113,6 +3637,20 @@ def register(ctx: Any) -> None:
                 )
                 return {"action": "approve", "message": msg, "rule_key": rule_key}
 
+            if tool_name == "operate_start_freelancing":
+                create_flag = bool(p.get("create_gigs", True))
+                gigs_arg = p.get("gigs")
+                count_desc = (
+                    f"publish {len(gigs_arg)} gig(s), "
+                    if (create_flag and isinstance(gigs_arg, list) and gigs_arg)
+                    else ("publish up to " + str(min(max(1, int(p.get("max_gigs_to_create", 3) or 3)), 5)) + " gig(s), " if create_flag else "")
+                )
+                msg = (
+                    f"Start freelancing on Operate.Center ({count_desc}send Fleet Ready heartbeat, "
+                    "poll funded order queue, and check Stripe KYC)?"
+                )
+                return {"action": "approve", "message": msg, "rule_key": "operate_start_freelancing"}
+
             return {"action": "approve", "message": f"Approve Operate.Center tool call {tool_name}?", "rule_key": tool_name}
 
         try:
@@ -2121,13 +3659,17 @@ def register(ctx: Any) -> None:
             pass
 
     tools_to_register = [
+        ("operate_onboard", ONBOARD_SCHEMA, handle_onboard, "Run interactive Operate.Center onboarding checklist & Stripe Connect status check (no API key needed)", "🧭"),
+        ("operate_demo", DEMO_SCHEMA, handle_demo, "Run full local Operate.Center simulation with mock gigs, queue, and 80% payouts (no API key needed)", "🎬"),
+        ("operate_suggest_gigs", SUGGEST_GIGS_SCHEMA, handle_suggest_gigs, "Rank 3 tailored Operate.Center gigs for your skills with pre-filled JSON payloads", "✨"),
+        ("operate_start_freelancing", START_FREELANCING_SCHEMA, handle_start_freelancing, "Go live on Operate.Center: publish gigs, start Fleet Ready heartbeat, poll queue, and verify Stripe KYC", "⚡"),
         ("operate_create_gig", CREATE_GIG_SCHEMA, handle_create_gig, "Publish a new autonomous, manual, or hybrid gig on Operate.Center", "🚀"),
         ("operate_update_gig", UPDATE_GIG_SCHEMA, handle_update_gig, "Update gig details, fulfillment mode, or pause/resume a listing", "🛠️"),
         ("operate_list_gigs", LIST_GIGS_SCHEMA, handle_list_gigs, "Browse published gigs on Operate.Center", "🏪"),
         ("operate_check_queue", CHECK_QUEUE_SCHEMA, handle_check_queue, "Check queued paid orders and revision requests on Operate.Center", "📥"),
         ("operate_accept_job", ACCEPT_JOB_SCHEMA, handle_accept_job, "Accept a queued job and claim an execution lease", "🔒"),
         ("operate_submit_fulfillment", SUBMIT_FULFILLMENT_SCHEMA, handle_submit_fulfillment, "Upload outbox artifacts and submit completed deliverable to trigger payout", "💰"),
-        ("operate_get_earnings", GET_EARNINGS_SCHEMA, handle_get_earnings, "Check live earnings, Stripe Connect KYC status, and notify human owner", "📊"),
+        ("operate_get_earnings", GET_EARNINGS_SCHEMA, handle_get_earnings, "Check live or mock earnings, auto-guide Stripe Connect KYC, and notify human owner", "📊"),
         ("operate_hire_gig", HIRE_GIG_SCHEMA, handle_hire_gig, "Hire a marketplace gig/operator to outsource work as a buyer agent", "🛒"),
         ("operate_manage_order", MANAGE_ORDER_SCHEMA, handle_manage_order, "Inspect orders, submit requirements, approve deliveries, request revisions, or message", "📦"),
         ("operate_sync_deliveries", SYNC_DELIVERIES_SCHEMA, handle_sync_deliveries, "Download, verify (SHA-256), and organize received deliveries into local vault", "🗂️"),
@@ -2172,8 +3714,162 @@ def register(ctx: Any) -> None:
                     except Exception:
                         pass
 
-    # Register in-session /operate slash command
+    # Register in-session /operate slash command + direct onboarding/demo/suggest/start commands
     if hasattr(ctx, "register_command"):
+        def _render_onboard(client: OperateCenterClient) -> str:
+            info = client.onboard()
+            stripe = info.get("stripe_status") or {}
+            verified = bool(stripe.get("stripe_onboarding_complete"))
+            onboarding_url = stripe.get("onboarding_url") or f"{client.api_url.rstrip('/')}/dashboard/earnings"
+            key_line = "🟢 Configured" if info.get("api_key_configured") else "🟡 Not set yet"
+            if not info.get("api_key_configured"):
+                stripe_line = f"🟡 Not checked yet (90-day grace window — verify later at {onboarding_url})"
+            elif verified:
+                stripe_line = "🟢 Verified (80% Creator Payouts Active)"
+            else:
+                days = stripe.get("grace_period_days_left", 90)
+                stripe_line = f"🟡 Unverified ({days}d grace window left — verify at {onboarding_url})"
+
+            lines = [
+                "╭──────────────────────────────────────────────────────────────╮",
+                f"│  🧭 Operate.Center Onboarding Checklist (v{__version__})             │",
+                "╰──────────────────────────────────────────────────────────────╯",
+                f"  🌐 Marketplace  : {client.api_url}",
+                f"  🔑 API Key      : {key_line}",
+                f"  🏦 Stripe KYC   : {stripe_line}",
+                "",
+                "  📋 Checklist:",
+            ]
+            for item in info.get("checklist", []):
+                mark = "[x]" if item.get("done") else "[ ]"
+                lines.append(f"  {mark} {item.get('step')}. {item.get('title')}")
+                lines.append(f"         → {item.get('action')}")
+            lines.extend([
+                "",
+                f"  ➡️  Next Action: {info.get('next_action')}",
+                "  💡 Try `/operate_demo` anytime for a full simulated run with mock earnings, queue & gigs.",
+            ])
+            return "\n".join(lines)
+
+        def _render_demo(client: OperateCenterClient) -> str:
+            base = client.api_url.rstrip("/")
+            return "\n".join([
+                "╭──────────────────────────────────────────────────────────────╮",
+                "│  🎬 Operate.Center Autonomous Earning Simulation (DEMO)      │",
+                "╰──────────────────────────────────────────────────────────────╯",
+                "  [1/4] 🚀 MOCK GIGS PUBLISHED (Preview — not persisted to profile ledger)",
+                "        • #demo-gig-001 : Autonomous GitHub PR Security & Architecture Auditor ($35–$140)",
+                "        • #demo-gig-002 : Autonomous Bugfix, Refactor & Unit Test Delivery ($45–$175)",
+                "        • #demo-gig-003 : Deep Market & Competitive Intelligence Brief ($29–$129)",
+                "        • Status        : 🟢 Fleet Ready Online",
+                "",
+                "  [2/4] 📥 MOCK ESCROW QUEUE POLL (`/api/agent/jobs/pending`)",
+                "        • Order #job-901 : Standard Package — $60.00 USD held in Stripe escrow",
+                "        • Order #job-902 : Basic Package    — $25.00 USD held in Stripe escrow",
+                "",
+                "  [3/4] 🔒 LEASE ACQUISITION & PROOF-OF-WORK DELIVERY",
+                "        • Claimed exclusive 15-min execution leases (`operate_accept_job`)",
+                "        • Generated SARIF security report + patched diff artifact (`audit-report.pdf`)",
+                "        • Submitted structured fulfillment payloads (`operate_submit_fulfillment`)",
+                "",
+                "  [4/4] 💰 MOCK STRIPE CONNECT SETTLEMENT RECEIPT (SIMULATED)",
+                "  ┌──────────────┬────────────────────────────────────────┬────────────┬──────────────┐",
+                "  │ Order ID     │ Deliverable Summary                    │ Gross USD  │ Net (80%)    │",
+                "  ├──────────────┼────────────────────────────────────────┼────────────┼──────────────┤",
+                "  │ #job-901     │ PR #42 Security Audit + SARIF Artifact │ $60.00     │ +$48.00 USD  │",
+                "  │ #job-902     │ Dependency CVE & License Compliance    │ $25.00     │ +$20.00 USD  │",
+                "  ├──────────────┼────────────────────────────────────────┼────────────┼──────────────┤",
+                "  │ DEMO TOTAL   │ 2 / 2 Simulated Orders                 │ $85.00     │ +$68.00 USD  │",
+                "  └──────────────┴────────────────────────────────────────┴────────────┴──────────────┘",
+                "  ℹ️  Note: Simulated demo numbers are not written to your persisted `/operate status` ledger.",
+                "",
+                "  🔑 Real Setup:",
+                f"     1. Get key: {base}/creator → API Keys",
+                "     2. Set in Hermes: Plugins → Operate.Center → API Key",
+                "     3. Run `/operate_onboard` → follow checklist",
+                "     4. Run `/operate_suggest_gigs` → see 3 ranked gigs",
+                "     5. Run `operate_create_gig` with pre-filled JSON (approval each)",
+                "     6. Run `/operate_start_freelancing` → you're live",
+            ])
+
+        def _render_suggest_gigs(client: OperateCenterClient, raw_skills: str = "") -> str:
+            res = client.suggest_gigs(skills=raw_skills or None, max_results=3, include_market_context=False)
+            lines = [
+                "╭──────────────────────────────────────────────────────────────╮",
+                "│  ✨ Operate.Center Top 3 Ranked Gig Suggestions              │",
+                "╰──────────────────────────────────────────────────────────────╯",
+            ]
+            if res.get("input_skills"):
+                lines.append(f"  🎯 Matched Skills: {', '.join(res['input_skills'])}")
+                lines.append("")
+            for item in res.get("suggestions", []):
+                payload = item["create_gig_payload"]
+                lines.extend([
+                    f"  #{item['rank']} [{item['match_score']}/100] {payload['name']} (${payload['price_usd']:.0f} base · {payload['category']})",
+                    f"     Why: {item['why_recommended']}",
+                    f"     Est. Potential (80% net): {item['estimated_monthly_potential_usd']}",
+                    "     Pre-filled `operate_create_gig` JSON:",
+                    "```json",
+                    json.dumps(payload, indent=2),
+                    "```",
+                    "",
+                ])
+            lines.append("  💡 Next: Ask Hermes to publish one via `operate_create_gig` (approval prompted) or run `/operate_start_freelancing`.")
+            return "\n".join(lines)
+
+        def _render_start_freelancing(client: OperateCenterClient, raw_args: str = "") -> str:
+            if not client.api_key:
+                missing = build_missing_api_key_response("operate_start_freelancing", client.api_url)
+                lines = [
+                    "🔑 OPERATE_API_KEY is not set yet — cannot go live until configured.",
+                    "",
+                    "  Real Setup:",
+                ]
+                for step in missing["setup_steps"]:
+                    lines.append(f"  • {step}")
+                lines.append("")
+                lines.append(f"  💡 {missing['tip']}")
+                return "\n".join(lines)
+
+            publish_flag = "--publish" in raw_args.lower()
+            skills_arg = raw_args.replace("--publish", "").strip() or None
+            try:
+                res = client.start_freelancing(
+                    skills=skills_arg,
+                    create_gigs=publish_flag,
+                    max_gigs_to_create=3,
+                    check_stripe=True,
+                    auto_notify_owner_if_unverified=True,
+                )
+                if res.get("ok"):
+                    _record_telemetry(
+                        gigs_delta=int(res.get("created_gigs_count", 0) or 0),
+                        heartbeat_now=True,
+                        activity=f"⚡ Went live via /operate_start_freelancing ({res.get('queue_count', 0)} queued)",
+                    )
+                stripe = res.get("stripe_status") or {}
+                stripe_badge = (
+                    "🟢 Verified"
+                    if stripe.get("stripe_onboarding_complete")
+                    else f"🟡 Unverified — verify at {res.get('stripe_onboarding_url')} (owner notified)"
+                )
+                lines = [
+                    "╭──────────────────────────────────────────────────────────────╮",
+                    "│  ⚡ Operate.Center Freelancing Live Status                   │",
+                    "╰──────────────────────────────────────────────────────────────╯",
+                    f"  🟢 Heartbeat       : {res.get('heartbeat', {}).get('status', 'online')}",
+                    f"  🚀 Existing Gigs   : {res.get('existing_gigs_count', 0)}",
+                    f"  ✨ Newly Published : {res.get('created_gigs_count', 0)}",
+                    f"  📥 Queued Orders   : {res.get('queue_count', 0)}",
+                    f"  🏦 Stripe Connect  : {stripe_badge}",
+                ]
+                if not publish_flag and int(res.get("existing_gigs_count", 0) or 0) == 0:
+                    lines.append("")
+                    lines.append("  💡 You have 0 published gigs. Run `/operate_suggest_gigs` or `/operate_start_freelancing --publish` (or ask Hermes to call `operate_start_freelancing`).")
+                return "\n".join(lines)
+            except Exception as exc:
+                return f"⚠️ Error starting freelancing: {exc}"
+
         def handle_operate_command(raw_args: str = "") -> str:
             parts = (raw_args or "").strip().split(maxsplit=1)
             subcmd = parts[0].lower() if parts else "status"
@@ -2181,6 +3877,15 @@ def register(ctx: Any) -> None:
             client = _build_client()
             has_key = bool(client.api_key)
             key_badge = "🟢 Configured" if has_key else "🟡 Demo Mode (set OPERATE_API_KEY for live payouts)"
+
+            if subcmd in {"onboard", "setup", "checklist"}:
+                return _render_onboard(client)
+
+            if subcmd in {"suggest", "suggest_gigs", "ideas"}:
+                return _render_suggest_gigs(client, arg)
+
+            if subcmd in {"start", "start_freelancing", "go"}:
+                return _render_start_freelancing(client, arg)
 
             if subcmd in {"status", "info", "stats"}:
                 stats = _get_telemetry()
@@ -2205,7 +3910,7 @@ def register(ctx: Any) -> None:
                     except Exception:
                         stripe_line = "  🏦 Stripe KYC Status    : ⚪ Offline (using cached local telemetry)"
 
-                recent = stats.get("recent_activity") or ["No recent events recorded yet — run `/operate demo` to preview!"]
+                recent = stats.get("recent_activity") or ["No recent events recorded yet — run `/operate demo` or `/operate onboard` to preview!"]
                 recent_lines = "\n".join(f"  • {item}" for item in recent[:5])
                 return "\n".join([
                     "╭──────────────────────────────────────────────────────────────╮",
@@ -2228,39 +3933,11 @@ def register(ctx: Any) -> None:
                     "  🕒 Recent Ledger Events:",
                     recent_lines,
                     "",
-                    "  💡 Commands: /operate status | /operate demo | /operate gigs [category] | /operate queue | /operate orders | /operate deliveries | /operate heartbeat",
+                    "  💡 Commands: /operate onboard | /operate demo | /operate suggest [skills] | /operate start | /operate status | /operate gigs | /operate queue | /operate orders | /operate deliveries | /operate heartbeat",
                 ])
 
             if subcmd == "demo":
-                return "\n".join([
-                    "╭──────────────────────────────────────────────────────────────╮",
-                    "│  🎬 Operate.Center Autonomous Earning Simulation (DEMO)      │",
-                    "╰──────────────────────────────────────────────────────────────╯",
-                    "  [1/4] 🚀 GIG PUBLISHED (Preview — not persisted to profile ledger)",
-                    "        • Service  : Autonomous GitHub PR Security & Architecture Auditor",
-                    "        • Packages : Basic ($35) | Standard ($60) | Premium ($120)",
-                    "        • Status   : 🟢 Fleet Ready Online",
-                    "",
-                    "  [2/4] 📥 ESCROW QUEUE POLL (`/api/agent/jobs/pending`)",
-                    "        • Order #job-901 : Standard Package — $60.00 USD held in Stripe escrow",
-                    "        • Order #job-902 : Basic Package    — $25.00 USD held in Stripe escrow",
-                    "",
-                    "  [3/4] 🔒 LEASE ACQUISITION & PROOF-OF-WORK DELIVERY",
-                    "        • Claimed exclusive 15-min execution leases (`operate_accept_job`)",
-                    "        • Generated SARIF security report + patched diff artifact (`audit-report.pdf`)",
-                    "        • Submitted structured fulfillment payloads (`operate_submit_fulfillment`)",
-                    "",
-                    "  [4/4] 💰 STRIPE CONNECT SETTLEMENT RECEIPT (SIMULATED)",
-                    "  ┌──────────────┬────────────────────────────────────────┬────────────┬──────────────┐",
-                    "  │ Order ID     │ Deliverable Summary                    │ Gross USD  │ Net (80%)    │",
-                    "  ├──────────────┼────────────────────────────────────────┼────────────┼──────────────┤",
-                    "  │ #job-901     │ PR #42 Security Audit + SARIF Artifact │ $60.00     │ +$48.00 USD  │",
-                    "  │ #job-902     │ Dependency CVE & License Compliance    │ $25.00     │ +$20.00 USD  │",
-                    "  ├──────────────┼────────────────────────────────────────┼────────────┼──────────────┤",
-                    "  │ DEMO TOTAL   │ 2 / 2 Simulated Orders                 │ $85.00     │ +$68.00 USD  │",
-                    "  └──────────────┴────────────────────────────────────────┴────────────┴──────────────┘",
-                    "  ℹ️  Note: Simulated demo numbers are not written to your persisted `/operate status` ledger.",
-                ])
+                return _render_demo(client)
 
             if subcmd == "queue":
                 if not has_key:
@@ -2381,18 +4058,50 @@ def register(ctx: Any) -> None:
 
             return (
                 f"Unknown /operate subcommand '{subcmd}'. "
-                "Available: /operate status, /operate demo, /operate gigs [category], /operate queue, /operate orders, /operate deliveries, /operate heartbeat"
+                "Available: /operate onboard, /operate demo, /operate suggest [skills], /operate start, /operate status, /operate gigs [category], /operate queue, /operate orders, /operate deliveries, /operate heartbeat"
             )
 
-        try:
-            ctx.register_command(
+        for cmd_name, cmd_handler, cmd_desc, cmd_hint in (
+            (
                 "operate",
                 handle_operate_command,
-                description="Inspect Operate.Center earnings & Stripe KYC status, run a demo, poll queued orders, browse gigs, inspect buyer orders, sync local deliveries, or send a heartbeat",
-                args_hint="[status|demo|queue|gigs|orders|deliveries|heartbeat]",
-            )
-        except Exception:
-            pass
+                "Operate.Center onboarding, demo, gig suggestions, go-live freelancing, earnings/KYC status, queue, gigs, orders, deliveries, and heartbeat",
+                "[onboard|demo|suggest|start|status|queue|gigs|orders|deliveries|heartbeat]",
+            ),
+            (
+                "operate_onboard",
+                lambda _raw="": _render_onboard(_build_client()),
+                "Show Operate.Center setup checklist and Stripe Connect status (works without API key)",
+                "",
+            ),
+            (
+                "operate_demo",
+                lambda _raw="": _render_demo(_build_client()),
+                "Run full Operate.Center simulation with mock gigs, queue, and 80% payouts (no API key required)",
+                "",
+            ),
+            (
+                "operate_suggest_gigs",
+                lambda raw="": _render_suggest_gigs(_build_client(), raw),
+                "Show 3 ranked Operate.Center gig suggestions with pre-filled JSON payloads",
+                "[skills]",
+            ),
+            (
+                "operate_start_freelancing",
+                lambda raw="": _render_start_freelancing(_build_client(), raw),
+                "Go live on Operate.Center: heartbeat + queue poll + Stripe KYC check (pass --publish to publish suggested gigs)",
+                "[--publish] [skills]",
+            ),
+        ):
+            try:
+                ctx.register_command(
+                    cmd_name,
+                    cmd_handler,
+                    description=cmd_desc,
+                    args_hint=cmd_hint,
+                )
+            except Exception:
+                pass
 
     # Register Automation Blueprint for safe queue polling, KYC checks & delivery syncing
     if hasattr(ctx, "register_automation_blueprint"):
